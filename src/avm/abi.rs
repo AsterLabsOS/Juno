@@ -85,6 +85,7 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.ui", "window") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.ui", "tree") => (Some(PERMISSION_UI_WINDOW), 1, HostResult::Unit),
         ("aster.ui", "stylesheet") => (Some(PERMISSION_UI_WINDOW), 1, HostResult::Unit),
+        ("aster.ui", "wait_event") => (Some(PERMISSION_UI_WINDOW), 0, HostResult::AnyRef),
         ("aster.ui", "clear") => (Some(PERMISSION_UI_WINDOW), 1, HostResult::Unit),
         ("aster.ui", "fill_rect") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.ui", "fill_round_rect") => (Some(PERMISSION_UI_WINDOW), 6, HostResult::Unit),
