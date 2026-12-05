@@ -1840,6 +1840,7 @@ fn avm_type(ty: &Ty) -> Type {
         Ty::Applied { .. }
         | Ty::Object(_)
         | Ty::Array(_)
+        | Ty::Tuple(_)
         | Ty::Intersection(_)
         | Ty::Union(_)
         | Ty::Function { .. }
@@ -2999,6 +3000,7 @@ impl<'a> FnCompiler<'a> {
         let dest = self.alloc_temp()?;
         let mut prepared = Vec::with_capacity(entries.len());
         let mut element_types = Vec::new();
+        let mut has_spread = false;
         for entry in entries {
             match entry {
                 ArrayEntry::Value(value) => {
@@ -3008,6 +3010,7 @@ impl<'a> FnCompiler<'a> {
                     prepared.push(Prepared::Value(reg));
                 }
                 ArrayEntry::Spread(value, _) => {
+                    has_spread = true;
                     let (reg, ty) = self.expression(value)?;
                     let ty = self.resolve(&ty)?;
                     let Ty::Array(element) = ty else {
@@ -3075,8 +3078,19 @@ impl<'a> FnCompiler<'a> {
             self.temps = write_mark;
         }
         let element = self.types.common_type(&element_types);
+        let ty = if !has_spread
+            && element_types.len() > 1
+            && matches!(element, Ty::Any)
+            && element_types
+                .iter()
+                .any(|candidate| candidate != &element_types[0])
+        {
+            Ty::Tuple(element_types.clone())
+        } else {
+            Ty::Array(Box::new(element))
+        };
         self.temps = mark + 1;
-        Ok((dest, Ty::Array(Box::new(element))))
+        Ok((dest, ty))
     }
 
     fn object_literal(&mut self, entries: &[ObjectEntry], span: Span) -> Result<(u8, Ty), Error> {
@@ -5144,6 +5158,7 @@ impl<'a> FnCompiler<'a> {
                     Ty::Any
                     | Ty::Object(_)
                     | Ty::Array(_)
+                    | Ty::Tuple(_)
                     | Ty::Function { .. }
                     | Ty::Class(_)
                     | Ty::Enum(_)
@@ -5574,6 +5589,7 @@ impl<'a> FnCompiler<'a> {
             Ty::Any
             | Ty::Object(_)
             | Ty::Array(_)
+            | Ty::Tuple(_)
             | Ty::Named(_)
             | Ty::KeyOf(_)
             | Ty::Class(_)
@@ -5750,8 +5766,13 @@ impl<'a> FnCompiler<'a> {
                 span,
             } => {
                 let array_ty = self.resolve(ty)?;
+                let tuple_elements = match &array_ty {
+                    Ty::Tuple(elements) => Some(elements.clone()),
+                    _ => None,
+                };
                 let element_ty = match &array_ty {
                     Ty::Array(element) => (**element).clone(),
+                    Ty::Tuple(elements) => elements.first().cloned().unwrap_or(Ty::Any),
                     Ty::Any => Ty::Any,
                     other => {
                         return Err(Error::new(
@@ -5763,6 +5784,10 @@ impl<'a> FnCompiler<'a> {
                 let length = self.alloc_temp()?;
                 self.asm.array_len(length, value);
                 for (index, pattern) in elements.iter().enumerate() {
+                    let bind_ty = match &tuple_elements {
+                        Some(elements) => elements.get(index).cloned().unwrap_or(Ty::Any),
+                        None => element_ty.clone(),
+                    };
                     let index_reg = self.alloc_temp()?;
                     self.asm.const_i32(index_reg, index as i32);
                     let has = self.alloc_temp()?;
@@ -5776,7 +5801,7 @@ impl<'a> FnCompiler<'a> {
                     self.asm.label(&missing);
                     self.asm.const_unit(element);
                     self.asm.label(&end);
-                    self.bind_pattern(pattern, &element_ty, element, mutable)?;
+                    self.bind_pattern(pattern, &bind_ty, element, mutable)?;
                 }
                 if let Some(rest) = rest {
                     let length = self.alloc_temp()?;
@@ -5985,6 +6010,7 @@ impl<'a> FnCompiler<'a> {
                 Ok(reg)
             }
             (Ty::Array(_), Ty::Array(_)) => Ok(reg),
+            (Ty::Tuple(_), Ty::Tuple(_)) | (Ty::Tuple(_), Ty::Array(_)) => Ok(reg),
             (Ty::Class(_), Ty::Class(_)) | (Ty::Enum(_), Ty::Enum(_)) => Ok(reg),
             (Ty::Function { .. }, Ty::Function { .. }) => Ok(reg),
             (Ty::Applied { .. }, Ty::Applied { .. }) => Ok(reg),

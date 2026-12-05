@@ -1525,3 +1525,52 @@ fn unique() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+#[test]
+fn compiles_tuple_types_and_destructuring() {
+    let source = "
+        function pair(value: number): [number, string] {
+            return [value, \"ok\"];
+        }
+        export function main(): number {
+            const [count, label] = pair(2);
+            return count + label.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn resolves_aster_library_modules() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-library-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        src.join("main.juno"),
+        "import { value } from \"aster:probe\";\nexport function main(): number { return value(); }",
+    )
+    .expect("main");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
+    std::fs::remove_dir_all(&root).ok();
+}

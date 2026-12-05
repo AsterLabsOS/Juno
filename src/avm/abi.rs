@@ -113,6 +113,8 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.assets", "getPackageAssetBytes") => {
             (Some(PERMISSION_ASSETS_READ), 1, HostResult::AnyRef)
         }
+        ("aster.runtime", "kind") => (None, 1, HostResult::I32),
+        ("aster.runtime", "ui") => (None, 0, HostResult::AnyRef),
         ("aster.account", "currentUser") => {
             (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::AnyRef)
         }

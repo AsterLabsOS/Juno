@@ -352,6 +352,12 @@ impl TypeTable {
                 Ok(Ty::Object(resolved))
             }
             Ty::Array(element) => Ok(Ty::Array(Box::new(self.resolve_inner(element, env, seen)?))),
+            Ty::Tuple(elements) => Ok(Ty::Tuple(
+                elements
+                    .iter()
+                    .map(|element| self.resolve_inner(element, env, seen))
+                    .collect::<Result<Vec<_>, _>>()?,
+            )),
             Ty::Intersection(parts) => {
                 let mut merged: BTreeMap<String, Field> = BTreeMap::new();
                 let mut any = false;
@@ -675,6 +681,28 @@ impl TypeTable {
             (Ty::Array(_), Ty::Array(_)) => {
                 Err(format!("cannot assign {} to {}", from.name(), to.name()))
             }
+            (Ty::Tuple(from_elements), Ty::Tuple(to_elements)) => {
+                if from_elements.len() != to_elements.len() {
+                    return Err(format!(
+                        "cannot assign {} to {}",
+                        from.name(),
+                        to.name()
+                    ));
+                }
+                for (index, (from_element, to_element)) in
+                    from_elements.iter().zip(to_elements).enumerate()
+                {
+                    self.assignable_resolved(from_element, to_element)
+                        .map_err(|reason| format!("tuple element {index}: {reason}"))?;
+                }
+                Ok(())
+            }
+            (Ty::Tuple(from_elements), Ty::Array(to_element)) => {
+                for element in from_elements {
+                    self.assignable_resolved(element, to_element)?;
+                }
+                Ok(())
+            }
             (Ty::StringLiteral(text), Ty::Template(parts)) => {
                 if template_matches(text, parts) {
                     Ok(())
@@ -788,12 +816,21 @@ impl TypeTable {
                 }
             }
             Pattern::Array { elements, rest, .. } => {
+                let tuple_elements = match ty {
+                    Ty::Tuple(elements) => Some(elements.clone()),
+                    _ => None,
+                };
                 let element_ty = match ty {
                     Ty::Array(element) => (**element).clone(),
+                    Ty::Tuple(elements) => elements.first().cloned().unwrap_or(Ty::Any),
                     _ => Ty::Any,
                 };
-                for pattern in elements {
-                    Self::bind_pattern(pattern, &element_ty, out);
+                for (index, pattern) in elements.iter().enumerate() {
+                    let bind_ty = match &tuple_elements {
+                        Some(elements) => elements.get(index).cloned().unwrap_or(Ty::Any),
+                        None => element_ty.clone(),
+                    };
+                    Self::bind_pattern(pattern, &bind_ty, out);
                 }
                 if let Some(rest) = rest
                     && let Pattern::Name(name, span) = rest.as_ref()

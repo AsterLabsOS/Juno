@@ -42,11 +42,11 @@ pub fn compile_project(
     sdk: &Sdk,
     config: &ProjectConfig,
 ) -> Result<CompiledModule, Error> {
-    let program = load_program(entry, config)?;
+    let program = load_program(entry, sdk, config)?;
     compilation::compile(&program, sdk, config)
 }
 
-fn load_program(entry: &Path, config: &ProjectConfig) -> Result<Program, Error> {
+fn load_program(entry: &Path, sdk: &Sdk, config: &ProjectConfig) -> Result<Program, Error> {
     let mut merged = Program {
         imports: Vec::new(),
         types: Vec::new(),
@@ -57,16 +57,26 @@ fn load_program(entry: &Path, config: &ProjectConfig) -> Result<Program, Error> 
     };
     let mut visited = BTreeSet::new();
     let mut parsed = BTreeMap::new();
-    visit_module(entry, config, &mut visited, &mut parsed, &mut merged)?;
+    visit_module(
+        entry,
+        sdk,
+        config,
+        &mut visited,
+        &mut parsed,
+        &mut merged,
+        true,
+    )?;
     Ok(merged)
 }
 
 fn visit_module(
     path: &Path,
+    sdk: &Sdk,
     config: &ProjectConfig,
     visited: &mut BTreeSet<PathBuf>,
     parsed: &mut BTreeMap<PathBuf, Program>,
     merged: &mut Program,
+    is_root: bool,
 ) -> Result<(), Error> {
     let canonical = path
         .canonicalize()
@@ -87,14 +97,18 @@ fn visit_module(
     let mut remove = Vec::new();
     let mut user_namespaces = Vec::new();
     for (index, import) in program.imports.iter().enumerate() {
-        if !is_relative_module(&import.module) {
+        let child_path = if is_relative_module(&import.module) {
+            Some(resolve_module(&canonical, &import.module))
+        } else {
+            resolve_library_module(sdk, &import.module)
+        };
+        let Some(child_path) = child_path else {
             continue;
-        }
+        };
         if let Some(namespace) = &import.namespace {
             user_namespaces.push((namespace.clone(), import.span));
         }
-        let child_path = resolve_module(&canonical, &import.module);
-        visit_module(&child_path, config, visited, parsed, merged)?;
+        visit_module(&child_path, sdk, config, visited, parsed, merged, false)?;
         let child = parsed.get(&child_path.canonicalize().map_err(|error| {
             Error::plain(format!("cannot resolve {}: {error}", child_path.display()))
         })?);
@@ -166,7 +180,16 @@ fn visit_module(
     parsed.insert(canonical, program.clone());
     merged.imports.extend(program.imports);
     merged.types.extend(program.types);
-    merged.functions.extend(program.functions);
+    if is_root {
+        merged.functions.extend(program.functions);
+    } else {
+        // Imported modules contribute callable functions, not module exports.
+        // Only the entry module's own exports are the package entry points.
+        merged.functions.extend(program.functions.into_iter().map(|mut function| {
+            function.exported = false;
+            function
+        }));
+    }
     merged.classes.extend(program.classes);
     merged.enums.extend(program.enums);
     merged.namespaces.extend(program.namespaces);
@@ -186,6 +209,22 @@ fn resolve_module(importer: &Path, module: &str) -> PathBuf {
         path.set_extension("juno");
     }
     path
+}
+
+/// Resolve a framework source module such as `aster:ui` to `<sdk>/lib/ui.juno`.
+fn resolve_library_module(sdk: &Sdk, module: &str) -> Option<PathBuf> {
+    let name = module.strip_prefix("aster:")?;
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.split('/').any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    let mut path = sdk.library_root().join(name);
+    if path.extension().is_none() {
+        path.set_extension("juno");
+    }
+    Some(path)
 }
 
 fn clone_function_as(local: &str, imported: &Function, span: Span) -> Function {

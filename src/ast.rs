@@ -68,6 +68,7 @@ pub enum Ty {
     },
     Object(Vec<Field>),
     Array(Box<Ty>),
+    Tuple(Vec<Ty>),
     Intersection(Vec<Ty>),
     Union(Vec<Ty>),
     Function {
@@ -140,6 +141,10 @@ impl Ty {
             Self::Applied { name, args } => {
                 let inner = args.iter().map(Ty::name).collect::<Vec<_>>().join(", ");
                 format!("{name}<{inner}>")
+            }
+            Self::Tuple(elements) => {
+                let inner = elements.iter().map(Ty::name).collect::<Vec<_>>().join(", ");
+                format!("[{inner}]")
             }
             Self::Object(fields) => {
                 let inner = fields

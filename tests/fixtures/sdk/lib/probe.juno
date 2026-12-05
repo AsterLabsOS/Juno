@@ -1,0 +1,9 @@
+export function value(): number {
+  return 7;
+}
+
+// A generic that the test app never instantiates. Library generics must not be
+// forced into the final module's export table.
+export function unused<T>(value: T): T {
+  return value;
+}

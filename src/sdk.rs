@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug)]
 pub struct Sdk {
     modules: BTreeMap<String, Interface>,
+    root: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +34,12 @@ impl Sdk {
 
     pub fn modules(&self) -> impl Iterator<Item = &Interface> {
         self.modules.values()
+    }
+
+    /// Source-only framework libraries live beside the declarations, under
+    /// `<sdk>/lib`. `import ... from "aster:ui"` resolves to `lib/ui.juno`.
+    pub fn library_root(&self) -> PathBuf {
+        self.root.join("lib")
     }
 }
 
@@ -120,7 +127,10 @@ pub fn load(root: &Path) -> Result<Sdk, Error> {
         )));
     }
 
-    Ok(Sdk { modules })
+    Ok(Sdk {
+        modules,
+        root: root.to_path_buf(),
+    })
 }
 
 /// Locate a workspace SDK by walking up from `start`.

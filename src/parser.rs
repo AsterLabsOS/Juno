@@ -916,9 +916,26 @@ impl<'a> Parser<'a> {
         } else if self.eat(&TokenKind::Undefined) {
             Ty::Undefined
         } else if self.eat(&TokenKind::LBracket) {
-            let element = self.type_expr()?;
-            self.expect(&TokenKind::RBracket, "`]` after an array element type")?;
-            Ty::Array(Box::new(element))
+            let first = self.type_expr()?;
+            if self.eat(&TokenKind::Comma) {
+                let mut elements = vec![first];
+                if !matches!(self.peek(), TokenKind::RBracket) {
+                    loop {
+                        elements.push(self.type_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        if matches!(self.peek(), TokenKind::RBracket) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "`]` after a tuple type")?;
+                Ty::Tuple(elements)
+            } else {
+                self.expect(&TokenKind::RBracket, "`]` after an array element type")?;
+                Ty::Array(Box::new(first))
+            }
         } else if self.eat(&TokenKind::LParen) {
             let mut inner = Vec::new();
             let mut dynamic_this = false;
