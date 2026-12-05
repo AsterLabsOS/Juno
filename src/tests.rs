@@ -1420,7 +1420,27 @@ fn exports_generic_functions() {
     ";
     let compiled = compile(source);
     let module = parsed_module(&compiled);
+    assert!(module.export("identity<number>").is_some());
     assert!(module.export("identity").is_some());
+    assert!(module.export("main").is_some());
+}
+
+#[test]
+fn exports_multiple_generic_specializations() {
+    let source = "
+        export function identity<T>(value: T): T { return value; }
+
+        export function main(): number {
+            const number = identity(3);
+            const text = identity<string>(\"x\");
+            return number + text.length;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(module.export("identity<number>").is_some());
+    assert!(module.export("identity<string>").is_some());
+    assert!(module.export("identity").is_none());
     assert!(module.export("main").is_some());
 }
 
@@ -1441,10 +1461,15 @@ fn compiles_generic_base_class_specializations() {
             constructor(value: T) { super(value); }
         }
 
+        class NamedBox<V> extends Base {
+            constructor(value: V) { super(value); }
+        }
+
         export function main(): number {
             const numberBox = new NumberBox(4);
             const genericBox = new GenericBox<number>(5);
-            return numberBox.get() + genericBox.get();
+            const namedBox = new NamedBox<number>(6);
+            return numberBox.get() + genericBox.get() + namedBox.get();
         }
     ";
     let compiled = compile(source);

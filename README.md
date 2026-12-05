@@ -259,7 +259,7 @@ continue to compile while they migrate to `function` and lowercase types.
   the VM extensions in [docs/targets.md](docs/targets.md).
 - Generic functions and classes are monomorphised for concrete type arguments;
   uninferable generic parameters fall back to `any`. Exported generic functions
-  are erased to `any`.
+  are exported as concrete specializations.
 - Non-arrow function expressions use dynamic `this`; the VM extension is in
   [docs/targets.md](docs/targets.md).
 - A function has a bounded local-register budget; split complex functions into

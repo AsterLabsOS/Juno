@@ -182,11 +182,11 @@ request was accepted. `IsTaskCancelled rd, ra` reports whether cancellation was
 requested. Cancellation is cooperative and per task:
 
 - cancelling a completed task is a no-op and writes `false`;
-- cancelling a running task marks it and writes `true`;
-- `Await` on a task that was cancelled before completion raises a cancellable
-  cancellation value through the normal exception handler;
-- a task that observes cancellation while running should stop at its next
-  `await` or explicit check.
+- cancelling a pending task marks it cancelled and completes it with `Unit`;
+  awaiting it yields `Unit` and does not run the body;
+- cancelling a running task marks it, but the task finishes cooperatively; it can
+  poll `isCancelled()` and return early;
+- `Await` on a task that already finished yields its stored result.
 
 ## Call arity
 

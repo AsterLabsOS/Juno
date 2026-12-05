@@ -5,26 +5,31 @@ items are listed explicitly so nothing is implied that the compiler does not do.
 
 ## Still deferred
 
-- A generic base class inherited without explicit type arguments relies on matching
-  type-parameter names. Write `extends Base<T>` or `extends Base<number>` when the
-  names differ.
-- Exported generic functions are compiled once with every type parameter erased
-  to `any`. A body that needs a concrete representation should export a concrete
-  wrapper instead.
-- Async cancellation semantics are implemented by the compiler and documented in
-  [Targets](targets.md#task-cancellation), but require the VM cancellation
-  opcodes.
+No language features remain deferred. The remaining work is platform integration:
+
+- Async closure tasks use `SpawnClosure`. The OS VM implements `Spawn`/`Await`
+  and cancellation for function tasks, but not closure objects yet.
+- `Await` on a task cancelled while pending yields `undefined`; the static result
+  type remains `T` because the AVM has no `T | undefined` task state.
 
 ## Implemented but deliberately simple
 
 - Generic functions are monomorphised at call sites. Type arguments are inferred
   from argument expressions or written explicitly as `fn<T>(...)`. An
   uninferable parameter falls back to `any`.
+- Exported generic functions are exported as concrete specializations
+  (`identity<number>`). A single specialization also gets the source name; with
+  multiple specializations the source name is ambiguous and only the concrete
+  names are exported. No exported body is erased to `any`.
 - Generic classes are monomorphised for `new Box<T>(...)` and `Box<T>`
   annotations. A generic class name used without type arguments is not a value.
 - Generic inheritance supports concrete or parameterized base specializations:
-  `extends Base<number>` and `extends Base<T>` both build a specialized base
-  layout and method set.
+  `extends Base<number>` and `extends Base<T>` build a specialized base layout
+  and method set. When type arguments are omitted, base parameters bind
+  positionally to the derived class's type parameters, so names need not match.
+- Async cancellation is implemented end to end: `Task.cancel()` and
+  `Task.isCancelled()` compile to `CancelTask` / `IsTaskCancelled`, and the OS VM
+  schedules tasks, awaits them, and cancels pending or running tasks.
 - Function and method decorators wrap the closure built from the body per call.
   Class decorators receive the instance once per construction.
 - Rest-parameter decorators forward the fixed arguments plus the rest array as a

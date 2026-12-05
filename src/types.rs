@@ -807,12 +807,32 @@ fn merge_class_fields_env(
                 base_env.insert(param.clone(), substitute_type(arg, env));
             }
         } else {
-            for param in &base_class.type_params {
-                if let Some(value) = env.get(param) {
-                    base_env.insert(param.clone(), value.clone());
-                } else if class.type_params.is_empty() {
-                    base_env.insert(param.clone(), Ty::Any);
-                }
+            if class.type_params.len() < base_class.type_params.len() {
+                return Err(Error::new(
+                    class.span,
+                    format!(
+                        "generic base class '{}' needs explicit type arguments",
+                        base_name
+                    ),
+                ));
+            }
+            for (index, param) in base_class.type_params.iter().enumerate() {
+                let value = if let Some(value) = env.get(param) {
+                    value.clone()
+                } else if let Some(derived_param) = class.type_params.get(index) {
+                    env.get(derived_param)
+                        .cloned()
+                        .unwrap_or_else(|| Ty::Named(derived_param.clone()))
+                } else {
+                    return Err(Error::new(
+                        class.span,
+                        format!(
+                            "generic base class '{}' needs explicit type arguments",
+                            base_name
+                        ),
+                    ));
+                };
+                base_env.insert(param.clone(), value);
             }
         }
         merge_class_fields_env(classes, base_name, &base_env, seen)?

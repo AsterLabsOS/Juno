@@ -77,6 +77,10 @@ class GenericBox<T> extends Base<T> {
 }
 ```
 
+When base type arguments are omitted, the base type parameters bind positionally
+to the derived class's type parameters, so `class Box<V> extends Base` is
+equivalent to `extends Base<V>`.
+
 ## Enums
 
 Simple enum:

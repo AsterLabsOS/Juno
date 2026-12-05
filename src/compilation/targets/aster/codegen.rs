@@ -192,7 +192,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                 "extern functions are only allowed in SDK files",
             ));
         }
-        if !function.type_params.is_empty() && !function.exported {
+        if !function.type_params.is_empty() {
             continue;
         }
         if functions.contains_key(&function.name) {
@@ -338,7 +338,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
     ctx.register_imports(program, sdk, &types)?;
 
     for function in &program.functions {
-        if !function.type_params.is_empty() && !function.exported {
+        if !function.type_params.is_empty() {
             continue;
         }
         let info = ctx.functions[&function.name].clone();
@@ -390,17 +390,47 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
 
     let mut exports = Vec::new();
     for function in &program.functions {
-        if function.exported {
+        if !function.exported {
+            continue;
+        }
+        if function.type_params.is_empty() {
             let info = ctx.functions.get(&function.name).ok_or_else(|| {
                 Error::new(
                     function.span,
-                    format!(
-                        "generic function '{}' could not be exported; its body is not valid for `any`",
-                        function.name
-                    ),
+                    format!("missing function '{}'", function.name),
                 )
             })?;
             ctx.builder.export(&function.name, info.index);
+            exports.push(function.name.clone());
+            continue;
+        }
+        let prefix = format!("{}<", function.name);
+        let specializations: Vec<String> = ctx
+            .functions
+            .keys()
+            .filter(|name| name.starts_with(&prefix) && name.ends_with('>'))
+            .cloned()
+            .collect();
+        if specializations.is_empty() {
+            return Err(Error::new(
+                function.span,
+                format!(
+                    "exported generic function '{}' has no concrete instantiation; call it with concrete type arguments",
+                    function.name
+                ),
+            ));
+        }
+        for specialization in &specializations {
+            ctx.builder
+                .export(specialization, ctx.functions[specialization].index);
+            exports.push(specialization.clone());
+        }
+        // A single specialization also gets the source name so ordinary callers
+        // keep working. Multiple specializations are inherently ambiguous and
+        // are exported only under their concrete names.
+        if specializations.len() == 1 {
+            ctx.builder
+                .export(&function.name, ctx.functions[&specializations[0]].index);
             exports.push(function.name.clone());
         }
     }
@@ -566,9 +596,33 @@ fn class_base_info(
     }
     let mut base_env = BTreeMap::new();
     let args = if class.base_args.is_empty() {
+        if class.type_params.len() < base_class.type_params.len() {
+            return Err(Error::new(
+                class.span,
+                format!(
+                    "generic base class '{}' needs explicit type arguments",
+                    base_name
+                ),
+            ));
+        }
         let mut args = Vec::new();
-        for param in &base_class.type_params {
-            args.push(env.get(param).cloned().unwrap_or(Ty::Any));
+        for (index, param) in base_class.type_params.iter().enumerate() {
+            let arg = if let Some(value) = env.get(param) {
+                value.clone()
+            } else if let Some(derived_param) = class.type_params.get(index) {
+                env.get(derived_param)
+                    .cloned()
+                    .unwrap_or_else(|| Ty::Named(derived_param.clone()))
+            } else {
+                return Err(Error::new(
+                    class.span,
+                    format!(
+                        "generic base class '{}' needs explicit type arguments",
+                        base_name
+                    ),
+                ));
+            };
+            args.push(arg);
         }
         args
     } else {

@@ -104,10 +104,10 @@ const number = identity(5);          // identity<number>
 const text = identity<string>("x");  // explicit
 ```
 
-If a type parameter cannot be inferred it falls back to `any`. An exported generic
-function is also compiled once with every type parameter erased to `any`; export a
-concrete wrapper when the exported entry point requires a concrete
-representation.
+If a type parameter cannot be inferred it falls back to `any`. Exported generic
+functions are exported as concrete specializations such as `identity<number>`.
+When there is exactly one specialization it is also exported under the source
+name; with multiple specializations only the concrete names are exported.
 
 ## Decorators
 
