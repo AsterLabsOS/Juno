@@ -1,0 +1,126 @@
+name: Release
+
+run-name: Release ${{ github.ref_name }}
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: juno-windows-x86_64.zip
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: juno-linux-x86_64.tar.gz
+          - os: macos-13
+            target: x86_64-apple-darwin
+            archive: juno-macos-x86_64.tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: juno-macos-aarch64.tar.gz
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        env:
+          JUNO_RELEASE_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Test
+        env:
+          JUNO_RELEASE_VERSION: ${{ github.ref_name }}
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/juno.exe" "dist/juno.exe"
+          Copy-Item "README.md" "dist/README.md"
+          Copy-Item "docs" "dist/docs" -Recurse
+          Compress-Archive -Path "dist/*" -DestinationPath "${{ matrix.archive }}" -Force
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/juno" "dist/juno"
+          chmod +x "dist/juno"
+          cp "README.md" "dist/README.md"
+          cp -R "docs" "dist/docs"
+          tar -czf "${{ matrix.archive }}" -C dist juno README.md docs
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Add installer scripts
+        run: |
+          cp install.sh install.ps1 dist/
+
+      - name: Generate checksums
+        working-directory: dist
+        run: |
+          sha256sum juno-*.zip juno-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Juno ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/juno-*.zip
+            dist/juno-*.tar.gz
+            dist/SHA256SUMS
+            dist/install.sh
+            dist/install.ps1

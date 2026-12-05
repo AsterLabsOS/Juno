@@ -41,6 +41,17 @@ Lists the available SDK modules and their functions.
 
 Lists compiled target names, runtimes, memory models, and permission models.
 
+## `juno version`
+
+```text
+juno version
+juno --version
+juno -V
+```
+
+Prints the installed compiler version. Release builds embed the release tag
+(for example `v1.0.0`).
+
 ## `juno help`
 
 Prints usage and a short language summary.

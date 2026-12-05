@@ -27,6 +27,10 @@ fn run() -> Result<(), Error> {
         "sdk" => sdk_command(&rest),
         "init" => init_command(&rest),
         "targets" => targets_command(),
+        "version" | "--version" | "-V" => {
+            version();
+            Ok(())
+        }
         "help" | "--help" | "-h" => {
             help();
             Ok(())
@@ -155,6 +159,14 @@ fn sdk_command(args: &[String]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+fn version() {
+    const VERSION: &str = match option_env!("JUNO_RELEASE_VERSION") {
+        Some(version) => version,
+        None => env!("CARGO_PKG_VERSION"),
+    };
+    println!("juno {VERSION}");
 }
 
 fn targets_command() -> Result<(), Error> {
@@ -339,6 +351,7 @@ fn help() {
            juno check <file-or-project> [--sdk <dir>]\n\
            juno sdk [--sdk <dir>]\n\
            juno targets\n\
+           juno version\n\
            juno init <project> [--id <reverse.dns>] [--name <name>]\n\
          \n\
          A project contains juno.json, manifest.toml, and src/main.juno.\n\

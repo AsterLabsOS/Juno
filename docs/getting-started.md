@@ -1,6 +1,30 @@
 # Getting Started
 
-## Requirements
+## Install a release
+
+The repository ships two standalone installers:
+
+- `install.ps1` for Windows PowerShell.
+- `install.sh` for Linux and macOS.
+
+They download the release for the current OS and architecture, verify
+`SHA256SUMS`, install `juno` under a user directory, and add it to PATH. Re-run
+the same script with the upgrade flag to update, or use the self-update flag to
+fetch the latest installer.
+
+```powershell
+.\install.ps1 -Upgrade
+.\install.ps1 -SelfUpdate
+```
+
+```bash
+./install.sh --upgrade
+./install.sh --self-update
+```
+
+See the repository README for the full option list and release asset names.
+
+## Requirements for building from source
 
 - Rust stable (2024 edition).
 - A host linker for your Rust toolchain.

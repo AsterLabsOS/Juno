@@ -10,7 +10,62 @@ the `junolang` crate and builds its apps with the `aster` target.
 > **Target scope:** Aster is the only compilation target in this build. The
 > target is selected by `juno.json`.
 
-## Install and run
+## Install a release
+
+Releases are published from tags such as `v1.0.0`. Every release attaches a
+binary archive for Windows, Linux, macOS (Intel), and macOS (Apple silicon),
+plus `SHA256SUMS` and the installer scripts.
+
+### Windows
+
+```powershell
+irm https://raw.githubusercontent.com/AsterLabsOS/Juno/master/install.ps1 -OutFile install.ps1
+.\install.ps1
+```
+
+The default install directory is `%LOCALAPPDATA%\Juno\bin`, and the installer
+adds it to the user PATH.
+
+```powershell
+.\install.ps1 -Upgrade             # upgrade to the latest release
+.\install.ps1 -SelfUpdate          # fetch and run the latest installer
+.\install.ps1 -Version v1.0.0      # pin a release
+.\install.ps1 -InstallDir C:\tools\juno\bin
+.\install.ps1 -NoPath
+```
+
+### Linux and macOS
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AsterLabsOS/Juno/master/install.sh | bash
+```
+
+The default install directory is `~/.juno/bin`, and the installer adds it to the
+appropriate shell profile.
+
+```bash
+./install.sh --upgrade             # upgrade to the latest release
+./install.sh --self-update         # fetch and run the latest installer
+./install.sh --version v1.0.0      # pin a release
+./install.sh --dir "$HOME/bin"
+./install.sh --no-path
+```
+
+`JUNO_HOME` changes the install root and `JUNO_VERSION` changes the default
+release tag. Both installers verify the archive against `SHA256SUMS`, replace the
+binary atomically, and are safe to re-run.
+
+### Release assets
+
+- `juno-windows-x86_64.zip`
+- `juno-linux-x86_64.tar.gz`
+- `juno-macos-x86_64.tar.gz`
+- `juno-macos-aarch64.tar.gz`
+- `SHA256SUMS`
+- `install.sh`
+- `install.ps1`
+
+## Build from source
 
 ```text
 cargo build --release
@@ -19,6 +74,7 @@ cargo run -- check hello
 cargo run -- build hello
 cargo run -- sdk --sdk /path/to/aster/sdk
 cargo run -- targets
+cargo run -- --version
 ```
 
 The binary is named `juno`.
