@@ -4180,8 +4180,14 @@ impl<'a> FnCompiler<'a> {
                 if !args.is_empty() {
                     return Err(Error::new(span, "string.toString takes no arguments"));
                 }
+                // Allocate the destination before evaluating the receiver so
+                // the result stays at `mark`; callers assume exactly one live
+                // temporary and reset `temps` to `mark + 1`.
+                let dest = self.alloc_temp()?;
                 let (reg, _) = self.expression(&object)?;
-                Ok((reg, Ty::String))
+                self.asm.reg(Op::Mov, dest, reg);
+                self.temps = mark + 1;
+                Ok((dest, Ty::String))
             }
             "substring" | "slice" => {
                 if args.is_empty() || args.len() > 2 {
@@ -4190,6 +4196,13 @@ impl<'a> FnCompiler<'a> {
                         format!("string.{method} takes a start and optional end index"),
                     ));
                 }
+                // Reserve the result register first. If it were allocated
+                // after the receiver and index temporaries, resetting `temps`
+                // to `mark + 1` would leave the result above the live range
+                // and the next expression could overwrite it. That silently
+                // turned `head + tail` into `tail + tail` for two adjacent
+                // substring calls.
+                let dest = self.alloc_temp()?;
                 let (object_reg, object_ty) = self.expression(&object)?;
                 if !matches!(
                     self.resolve(&object_ty)?,
@@ -4212,7 +4225,6 @@ impl<'a> FnCompiler<'a> {
                 }
                 let start = bounds[0];
                 let end = if count == 2 { bounds[1] } else { length };
-                let dest = self.alloc_temp()?;
                 self.asm.string_slice(dest, object_reg, start, end);
                 self.temps = mark + 1;
                 Ok((dest, Ty::String))

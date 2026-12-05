@@ -1588,3 +1588,37 @@ fn compiles_string_slicing() {
     let module = parsed_module(&compiled);
     assert!(module.export("main").is_some());
 }
+
+#[test]
+fn adjacent_string_slices_keep_distinct_results() {
+    // Regression: substring allocated its result last and then reset the temp
+    // cursor, so the second call could reuse the first result register. A
+    // concatenation of two slices then read the same value twice and produced
+    // an empty string, which made Backspace wipe an entire field.
+    let source = r#"
+        export function main(): number {
+            const text: string = "hello";
+            const next: string = text.substring(0, 4) + text.substring(5);
+            return next.length;
+        }
+    "#;
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    let entry = module.export("main").expect("main").function as usize;
+    let code = &module.codes[entry];
+
+    let mut slices = Vec::new();
+    let mut concat = None;
+    for instr in code {
+        match instr.op {
+            crate::avm::isa::Op::StringSlice => slices.push(instr.rd),
+            crate::avm::isa::Op::StringConcat => concat = Some((instr.ra, instr.rb)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(slices.len(), 2, "expected two slice results");
+    let (left, right) = concat.expect("string concatenation");
+    assert_eq!((left, right), (slices[0], slices[1]));
+    assert_ne!(left, right, "the second slice must not overwrite the first");
+}
