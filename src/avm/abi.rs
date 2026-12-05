@@ -24,6 +24,8 @@ pub const PERMISSION_LOCATION_READ: &str = "location.read";
 pub const PERMISSION_CAMERA_CAPTURE: &str = "camera.capture";
 pub const PERMISSION_SCREEN_CAPTURE: &str = "screen.capture";
 pub const PERMISSION_PROCESS_ENV: &str = "process.env";
+pub const PERMISSION_ACCOUNT_READ: &str = "account.read";
+pub const PERMISSION_ASSETS_READ: &str = "assets.read";
 
 /// The closed permission catalog accepted by a manifest.
 pub const PERMISSION_CATALOG: &[&str] = &[
@@ -52,6 +54,8 @@ pub const PERMISSION_CATALOG: &[&str] = &[
     "automation.control",
     "accessibility.control",
     PERMISSION_PROCESS_ENV,
+    PERMISSION_ACCOUNT_READ,
+    PERMISSION_ASSETS_READ,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,7 +106,10 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.os", "platform") => (None, 0, HostResult::String),
         ("aster.os", "arch") => (None, 0, HostResult::String),
         ("aster.os", "hostname") => (None, 0, HostResult::String),
-        ("aster.os", "homedir") => (None, 0, HostResult::String),
+        ("aster.os", "homedir") => (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::String),
+        ("aster.assets", "getPackageAsset") => {
+            (Some(PERMISSION_ASSETS_READ), 1, HostResult::String)
+        }
         ("aster.os", "tmpdir") => (None, 0, HostResult::String),
         ("aster.os", "uptime") => (None, 0, HostResult::I64),
         ("aster.os", "cpus") => (None, 0, HostResult::AnyRef),
@@ -146,7 +153,7 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.path", "toNamespacedPath") => (None, 1, HostResult::String),
         ("aster.os", "totalmem") => (None, 0, HostResult::I64),
         ("aster.os", "freemem") => (None, 0, HostResult::I64),
-        ("aster.os", "userInfo") => (None, 0, HostResult::AnyRef),
+        ("aster.os", "userInfo") => (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::AnyRef),
         ("aster.os", "release") => (None, 0, HostResult::String),
         ("aster.os", "type") => (None, 0, HostResult::String),
         ("aster.os", "machine") => (None, 0, HostResult::String),

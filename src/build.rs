@@ -311,13 +311,18 @@ pub fn build_project(project: &Path, options: &BuildOptions) -> Result<BuildOutp
     let compiled = compile_project(&source_file, &sdk, &config)?;
     let (module_name, module_path) = validate_package(&manifest, &compiled)?;
 
-    let package = package::build(
-        &[
-            ("manifest.toml", manifest_text.as_bytes()),
-            (module_path.as_str(), compiled.module.as_slice()),
-        ],
-        true,
-    );
+    // Assets are ordinary package files under `assets/`. They are not
+    // unpacked or loaded with the module; the host returns one on demand.
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        ("manifest.toml".to_string(), manifest_text.into_bytes()),
+        (module_path, compiled.module.clone()),
+    ];
+    files.extend(collect_assets(project)?);
+    let entries: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_slice()))
+        .collect();
+    let package = package::build(&entries, true);
 
     let package_path = options.out.clone().unwrap_or_else(|| {
         project
@@ -340,6 +345,62 @@ pub fn build_project(project: &Path, options: &BuildOptions) -> Result<BuildOutp
         package_bytes: package.len(),
         permissions: compiled.permissions,
     })
+}
+
+/// Read `<project>/assets` into package entries named `assets/<relative>`.
+///
+/// The directory is optional. Assets are capped so a stray large file cannot
+/// turn a small app package into an accidental disk image.
+fn collect_assets(project: &Path) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
+    let root = project.join("assets");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut assets = Vec::new();
+    let mut total = 0usize;
+    walk_assets(&root, Path::new(""), &mut assets, &mut total)?;
+    if total > MAX_ASSET_BYTES {
+        return Err(Error::plain(format!(
+            "assets exceed {MAX_ASSET_BYTES} bytes"
+        )));
+    }
+    Ok(assets)
+}
+
+fn walk_assets(
+    root: &Path,
+    relative: &Path,
+    assets: &mut Vec<(String, Vec<u8>)>,
+    total: &mut usize,
+) -> Result<(), Error> {
+    let directory = root.join(relative);
+    let mut entries: Vec<_> = fs::read_dir(&directory)
+        .map_err(|error| {
+            Error::plain(format!("cannot read {}: {error}", directory.display()))
+        })?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let Some(name) = name else {
+            continue;
+        };
+        let next = relative.join(name);
+        if path.is_dir() {
+            walk_assets(root, &next, assets, total)?;
+        } else if path.is_file() {
+            let data = fs::read(&path).map_err(|error| {
+                Error::plain(format!("cannot read {}: {error}", path.display()))
+            })?;
+            *total = (*total).saturating_add(data.len());
+            let key = next.to_string_lossy().replace('\\', "/");
+            assets.push((format!("assets/{key}"), data));
+        }
+    }
+    Ok(())
 }
 
 /// Build a package from in-memory inputs. Used by build scripts and tests.
