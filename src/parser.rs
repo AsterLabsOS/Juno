@@ -110,6 +110,9 @@ impl<'a> Parser<'a> {
             } else if self.eat(&TokenKind::Type) {
                 self.index -= 1;
                 types.push(self.type_alias()?);
+            } else if self.eat(&TokenKind::Interface) {
+                self.index -= 1;
+                types.push(self.interface_decl()?);
             } else if self.eat(&TokenKind::Enum) {
                 self.index -= 1;
                 enums.push(self.enum_decl()?);
@@ -127,6 +130,9 @@ impl<'a> Parser<'a> {
                 } else if matches!(self.peek_at(1), TokenKind::Type) {
                     self.advance();
                     types.push(self.type_alias()?);
+                } else if matches!(self.peek_at(1), TokenKind::Interface) {
+                    self.advance();
+                    types.push(self.interface_decl()?);
                 } else {
                     functions.push(self.function()?);
                 }
@@ -320,6 +326,20 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn interface_decl(&mut self) -> Result<TypeAlias, Error> {
+        let span = self.expect(&TokenKind::Interface, "`interface`")?;
+        let (name, _) = self.expect_ident("an interface name")?;
+        let params = self.type_params()?;
+        self.expect(&TokenKind::LBrace, "`{` after an interface name")?;
+        let fields = self.object_fields()?;
+        Ok(TypeAlias {
+            name,
+            params,
+            ty: Ty::Object(fields),
+            span,
+        })
+    }
+
     fn enum_decl(&mut self) -> Result<EnumDecl, Error> {
         let span = self.expect(&TokenKind::Enum, "`enum`")?;
         let (name, _) = self.expect_ident("an enum name")?;
@@ -368,12 +388,26 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let mut implements = Vec::new();
+        if self.eat(&TokenKind::Implements) {
+            loop {
+                implements.push(self.type_expr()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
         self.expect(&TokenKind::LBrace, "`{` after a class header")?;
         let mut fields = Vec::new();
         let mut constructor = None;
         let mut methods = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             let member_span = self.span();
+            let readonly = matches!(self.peek(), TokenKind::Ident(name) if name == "readonly")
+                && matches!(self.peek_at(1), TokenKind::Ident(_));
+            if readonly {
+                self.advance();
+            }
             let is_async = self.eat(&TokenKind::Async);
             let has_function_keyword = self.eat(&TokenKind::Function) || self.eat(&TokenKind::Fn);
             let (member_name, _) = self.expect_ident("a class member name")?;
@@ -407,6 +441,7 @@ impl<'a> Parser<'a> {
                     name: member_name,
                     ty,
                     mutable: true,
+                    readonly,
                     default,
                     span: member_span,
                 });
@@ -417,6 +452,7 @@ impl<'a> Parser<'a> {
             name,
             type_params,
             base,
+            implements,
             fields,
             constructor,
             methods,
@@ -546,7 +582,13 @@ impl<'a> Parser<'a> {
                 }
                 let (name, name_span) = self.expect_ident("a destructured field name")?;
                 let sub = if self.eat(&TokenKind::Colon) {
-                    self.pattern()?
+                    self.pattern_with_default()?
+                } else if self.eat(&TokenKind::Assign) {
+                    Pattern::Default {
+                        pattern: Box::new(Pattern::Name(name.clone(), name_span)),
+                        value: self.expression()?,
+                        span: name_span,
+                    }
                 } else {
                     Pattern::Name(name.clone(), name_span)
                 };
@@ -566,7 +608,7 @@ impl<'a> Parser<'a> {
                     rest = Some(Box::new(self.pattern()?));
                     break;
                 }
-                elements.push(self.pattern()?);
+                elements.push(self.pattern_with_default()?);
                 if !self.eat(&TokenKind::Comma) {
                     break;
                 }
@@ -580,6 +622,21 @@ impl<'a> Parser<'a> {
         }
         let (name, name_span) = self.expect_ident("a binding name")?;
         Ok(Pattern::Name(name, name_span))
+    }
+
+    fn pattern_with_default(&mut self) -> Result<Pattern, Error> {
+        let pattern = self.pattern()?;
+        if self.eat(&TokenKind::Assign) {
+            let span = pattern.span();
+            let value = self.expression()?;
+            Ok(Pattern::Default {
+                pattern: Box::new(pattern),
+                value,
+                span,
+            })
+        } else {
+            Ok(pattern)
+        }
     }
 
     // ---- types -----------------------------------------------------------
@@ -613,28 +670,10 @@ impl<'a> Parser<'a> {
     }
 
     fn type_primary(&mut self) -> Result<Ty, Error> {
-        let mut ty = if self.eat(&TokenKind::LBrace) {
-            let mut fields = Vec::new();
-            loop {
-                if matches!(self.peek(), TokenKind::RBrace) {
-                    break;
-                }
-                let (name, span) = self.expect_ident("a field name")?;
-                let optional = self.eat(&TokenKind::Question);
-                self.expect(&TokenKind::Colon, "`:` after a field name")?;
-                let ty = self.type_expr()?;
-                fields.push(Field {
-                    name,
-                    ty,
-                    optional,
-                    span,
-                });
-                if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RBrace, "`}` after object fields")?;
-            Ty::Object(fields)
+        let mut ty = if self.eat(&TokenKind::Keyof) {
+            Ty::KeyOf(Box::new(self.type_primary()?))
+        } else if self.eat(&TokenKind::LBrace) {
+            Ty::Object(self.object_fields()?)
         } else if self.eat(&TokenKind::Null) {
             Ty::Null
         } else if self.eat(&TokenKind::Undefined) {
@@ -696,6 +735,35 @@ impl<'a> Parser<'a> {
             ty = Ty::Array(Box::new(ty));
         }
         Ok(ty)
+    }
+
+    fn object_fields(&mut self) -> Result<Vec<Field>, Error> {
+        let mut fields = Vec::new();
+        loop {
+            if matches!(self.peek(), TokenKind::RBrace) {
+                break;
+            }
+            if matches!(self.peek(), TokenKind::Ident(name) if name == "readonly")
+                && matches!(self.peek_at(1), TokenKind::Ident(_))
+            {
+                self.advance();
+            }
+            let (name, span) = self.expect_ident("a field name")?;
+            let optional = self.eat(&TokenKind::Question);
+            self.expect(&TokenKind::Colon, "`:` after a field name")?;
+            let ty = self.type_expr()?;
+            fields.push(Field {
+                name,
+                ty,
+                optional,
+                span,
+            });
+            if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "`}` after object fields")?;
+        Ok(fields)
     }
 
     /// Consume `>` in a type argument list, splitting the lexer's `>>` and
@@ -760,6 +828,18 @@ impl<'a> Parser<'a> {
     }
 
     fn statement(&mut self) -> Result<Stmt, Error> {
+        if let TokenKind::Ident(_) = self.peek()
+            && matches!(self.peek_at(1), TokenKind::Colon)
+        {
+            let (label, span) = self.expect_ident("a label")?;
+            self.expect(&TokenKind::Colon, "`:` after a label")?;
+            let statement = self.statement()?;
+            return Ok(Stmt::Labeled {
+                label,
+                statement: Box::new(statement),
+                span,
+            });
+        }
         if self.eat(&TokenKind::Let) {
             return self.let_statement(true);
         }
@@ -809,14 +889,24 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::Break) {
             let span = self.span();
             self.advance();
+            let label = if let TokenKind::Ident(_) = self.peek() {
+                Some(self.expect_ident("a label")?.0)
+            } else {
+                None
+            };
             self.end_statement()?;
-            return Ok(Stmt::Break { span });
+            return Ok(Stmt::Break { label, span });
         }
         if matches!(self.peek(), TokenKind::Continue) {
             let span = self.span();
             self.advance();
+            let label = if let TokenKind::Ident(_) = self.peek() {
+                Some(self.expect_ident("a label")?.0)
+            } else {
+                None
+            };
             self.end_statement()?;
-            return Ok(Stmt::Continue { span });
+            return Ok(Stmt::Continue { label, span });
         }
 
         self.simple_statement()
@@ -859,11 +949,15 @@ impl<'a> Parser<'a> {
             TokenKind::PlusAssign => BinaryOp::Add,
             TokenKind::MinusAssign => BinaryOp::Sub,
             TokenKind::StarAssign => BinaryOp::Mul,
+            TokenKind::StarStarAssign => BinaryOp::Pow,
             TokenKind::SlashAssign => BinaryOp::Div,
             TokenKind::PercentAssign => BinaryOp::Rem,
             TokenKind::AmpAssign => BinaryOp::BitAnd,
             TokenKind::PipeAssign => BinaryOp::BitOr,
             TokenKind::CaretAssign => BinaryOp::BitXor,
+            TokenKind::AndAndAssign => BinaryOp::And,
+            TokenKind::OrOrAssign => BinaryOp::Or,
+            TokenKind::QuestionQuestionAssign => BinaryOp::Nullish,
             TokenKind::ShlAssign => BinaryOp::Shl,
             TokenKind::ShrAssign => BinaryOp::Shr,
             TokenKind::ShrUAssign => BinaryOp::ShrU,
@@ -984,6 +1078,19 @@ impl<'a> Parser<'a> {
                     mutable,
                     ty,
                     iterable,
+                    body,
+                    span,
+                });
+            }
+            if self.eat(&TokenKind::In) {
+                let object = self.expression()?;
+                self.expect(&TokenKind::RParen, "`)` after `for...in`")?;
+                let body = self.block()?;
+                return Ok(Stmt::ForIn {
+                    pattern,
+                    mutable,
+                    ty,
+                    object,
                     body,
                     span,
                 });
@@ -1328,7 +1435,7 @@ impl<'a> Parser<'a> {
     }
 
     fn factor(&mut self) -> Result<Expr, Error> {
-        let mut left = self.unary()?;
+        let mut left = self.power()?;
         loop {
             let op = if self.eat(&TokenKind::Star) {
                 BinaryOp::Mul
@@ -1339,9 +1446,19 @@ impl<'a> Parser<'a> {
             } else {
                 break;
             };
-            let right = self.unary()?;
+            let right = self.power()?;
             let span = left.span();
             left = binary(op, left, right, span);
+        }
+        Ok(left)
+    }
+
+    fn power(&mut self) -> Result<Expr, Error> {
+        let left = self.unary()?;
+        if self.eat(&TokenKind::StarStar) {
+            let right = self.power()?;
+            let span = left.span();
+            return Ok(binary(BinaryOp::Pow, left, right, span));
         }
         Ok(left)
     }
@@ -1391,6 +1508,20 @@ impl<'a> Parser<'a> {
                 target: Box::new(target),
                 op: UpdateOp::Decrement,
                 prefix: true,
+                span,
+            });
+        }
+        if self.eat(&TokenKind::Delete) {
+            let span = self.tokens[self.index - 1].span;
+            let target = self.unary()?;
+            if !matches!(target, Expr::Member { .. } | Expr::Index { .. }) {
+                return Err(Error::new(
+                    span,
+                    "`delete` needs an object field or collection entry",
+                ));
+            }
+            return Ok(Expr::Delete {
+                target: Box::new(target),
                 span,
             });
         }
@@ -1541,6 +1672,34 @@ impl<'a> Parser<'a> {
                     prefix: false,
                     span,
                 };
+            } else if self.eat(&TokenKind::Bang) {
+                let span = expression.span();
+                expression = Expr::NonNull {
+                    value: Box::new(expression),
+                    span,
+                };
+            } else if matches!(self.peek(), TokenKind::Template(_)) {
+                let span = expression.span();
+                let token = self.advance();
+                let TokenKind::Template(parts) = token.kind else {
+                    unreachable!("template token")
+                };
+                let (strings, exprs) = self.template_parts(parts)?;
+                let strings_array = Expr::Array(
+                    strings
+                        .into_iter()
+                        .map(|text| ArrayEntry::Value(Expr::Str(text, span)))
+                        .collect(),
+                    span,
+                );
+                let mut args = vec![CallArg::Value(strings_array)];
+                args.extend(exprs.into_iter().map(CallArg::Value));
+                expression = Expr::Call {
+                    callee: Box::new(expression),
+                    args,
+                    optional: false,
+                    span,
+                };
             } else {
                 break;
             }
@@ -1646,6 +1805,26 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(Expr::Template(lowered, span))
+    }
+
+    fn template_parts(
+        &mut self,
+        parts: Vec<LexTemplatePart>,
+    ) -> Result<(Vec<String>, Vec<Expr>), Error> {
+        let mut strings = Vec::new();
+        let mut expressions = Vec::new();
+        let mut current = String::new();
+        for part in parts {
+            match part {
+                LexTemplatePart::Text(text) => current.push_str(&text),
+                LexTemplatePart::Expr(source) => {
+                    strings.push(std::mem::take(&mut current));
+                    expressions.push(parse_expression_source(&source, self.jsx)?);
+                }
+            }
+        }
+        strings.push(current);
+        Ok((strings, expressions))
     }
 
     fn array_literal(&mut self) -> Result<Expr, Error> {

@@ -203,6 +203,9 @@ pub enum Op {
     CatchValue = 0xC8,
     SpawnClosure = 0xC9,
     ArgAt = 0xCA,
+    I32Pow = 0xCB,
+    I64Pow = 0xCC,
+    F64Pow = 0xCD,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -414,6 +417,9 @@ impl Op {
             0xC8 => Self::CatchValue,
             0xC9 => Self::SpawnClosure,
             0xCA => Self::ArgAt,
+            0xCB => Self::I32Pow,
+            0xCC => Self::I64Pow,
+            0xCD => Self::F64Pow,
             _ => return None,
         })
     }

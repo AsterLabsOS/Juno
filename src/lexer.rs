@@ -44,6 +44,7 @@ pub enum TokenKind {
     Catch,
     Finally,
     Throw,
+    Delete,
     Async,
     Await,
     Return,
@@ -54,6 +55,9 @@ pub enum TokenKind {
     Export,
     Extern,
     Type,
+    Interface,
+    Implements,
+    Keyof,
     As,
     Extends,
     True,
@@ -83,6 +87,7 @@ pub enum TokenKind {
     Plus,
     Minus,
     Star,
+    StarStar,
     Slash,
     Percent,
     AndAnd,
@@ -103,11 +108,15 @@ pub enum TokenKind {
     PlusAssign,
     MinusAssign,
     StarAssign,
+    StarStarAssign,
     SlashAssign,
     PercentAssign,
     AmpAssign,
     PipeAssign,
     CaretAssign,
+    AndAndAssign,
+    OrOrAssign,
+    QuestionQuestionAssign,
     ShlAssign,
     ShrAssign,
     ShrUAssign,
@@ -208,7 +217,13 @@ impl<'a> Lexer<'a> {
                 }
                 '*' => {
                     self.bump();
-                    if self.eat('=') {
+                    if self.eat('*') {
+                        if self.eat('=') {
+                            TokenKind::StarStarAssign
+                        } else {
+                            TokenKind::StarStar
+                        }
+                    } else if self.eat('=') {
                         TokenKind::StarAssign
                     } else {
                         TokenKind::Star
@@ -287,7 +302,11 @@ impl<'a> Lexer<'a> {
                 '&' => {
                     self.bump();
                     if self.eat('&') {
-                        TokenKind::AndAnd
+                        if self.eat('=') {
+                            TokenKind::AndAndAssign
+                        } else {
+                            TokenKind::AndAnd
+                        }
                     } else if self.eat('=') {
                         TokenKind::AmpAssign
                     } else {
@@ -297,7 +316,11 @@ impl<'a> Lexer<'a> {
                 '|' => {
                     self.bump();
                     if self.eat('|') {
-                        TokenKind::OrOr
+                        if self.eat('=') {
+                            TokenKind::OrOrAssign
+                        } else {
+                            TokenKind::OrOr
+                        }
                     } else if self.eat('=') {
                         TokenKind::PipeAssign
                     } else {
@@ -317,7 +340,11 @@ impl<'a> Lexer<'a> {
                     if self.eat('.') {
                         TokenKind::QuestionDot
                     } else if self.eat('?') {
-                        TokenKind::QuestionQuestion
+                        if self.eat('=') {
+                            TokenKind::QuestionQuestionAssign
+                        } else {
+                            TokenKind::QuestionQuestion
+                        }
                     } else {
                         TokenKind::Question
                     }
@@ -446,6 +473,7 @@ impl<'a> Lexer<'a> {
             "catch" => TokenKind::Catch,
             "finally" => TokenKind::Finally,
             "throw" => TokenKind::Throw,
+            "delete" => TokenKind::Delete,
             "async" => TokenKind::Async,
             "await" => TokenKind::Await,
             "return" => TokenKind::Return,
@@ -456,6 +484,9 @@ impl<'a> Lexer<'a> {
             "export" => TokenKind::Export,
             "extern" => TokenKind::Extern,
             "type" => TokenKind::Type,
+            "interface" => TokenKind::Interface,
+            "implements" => TokenKind::Implements,
+            "keyof" => TokenKind::Keyof,
             "as" => TokenKind::As,
             "extends" => TokenKind::Extends,
             "true" => TokenKind::True,

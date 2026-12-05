@@ -86,6 +86,16 @@ const value = map["a"];
 
 Iteration yields `[key, value]` arrays.
 
+`delete` removes a map entry and returns whether it existed. On an object field
+it sets the slot to `undefined`, and on an array it sets the element to
+`undefined`:
+
+```juno
+const removed = delete map["a"];
+delete user.nickname;
+delete values[2];
+```
+
 ## Destructuring
 
 Object:

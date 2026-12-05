@@ -1,45 +1,44 @@
 # Limitations
 
-These are current boundaries, not permanent design rules. Features listed here
-are either intentionally deferred or require a VM capability that is not yet
-implemented.
+These are the current boundaries. Most are deliberate; the remaining items are
+listed explicitly so nothing is implied that the compiler does not do.
 
-## Language
+## Still deferred
 
-- No `interface`, `namespace`, decorators, or `implements`.
-- No operator overloading.
-- No full TypeScript type system: no conditional/mapped/template-literal types,
-  `keyof`, or `readonly`.
-- Optional chaining does not include a general non-null assertion (`value!`).
-- Object structural narrowing is conservative. A union must be narrowed before
-  member access.
+- `namespace` declarations and decorators.
+- Operator overloading.
+- Conditional, mapped, and template-literal types.
 - Generic functions and classes are erased to `any` at runtime. Generic type
   aliases with concrete arguments are substituted.
-- User module linking merges declarations. Namespace imports and aliasing of
-  generic/rest/default/destructured functions are not supported yet.
-- `switch` falls through; `match` does not.
-- Destructuring supports object/array patterns and rest; it does not support
-  default values inside patterns.
-- No `for...in`, labeled statements, `with`, or `delete`.
-- No `??=` or `&&=`/`||=` compound forms.
-- No `**` exponentiation operator.
-- No tagged template literals.
-- No `super(...)` call in derived class constructors.
-- Pattern matching on enum payloads is not implemented; read `.tag` and payload
-  fields explicitly.
-- Closures capture by reference through heap boxes; they do not implement
-  dynamic `this` rebinding for `function` expressions.
+- Functions with rest parameters cannot be re-exported under another name yet.
+- `with` is not implemented.
+- `function` expressions use lexical `this`, like arrows. Dynamic `this`
+  rebinding for non-arrow function values is not implemented.
+- `readonly` on object type fields is parsed but not enforced; `readonly` on
+  class fields is enforced. Constructors may initialize readonly fields.
+- A `finally` block does not run when a return or break leaves a `try` while the
+  finally is active.
+- `switch` falls through and `match` does not. This is intentional.
+- Pattern matching supports enum variants and simple value arms. It is not a
+  general structural pattern matcher.
+- Closures capture by reference through heap boxes. Captured variables are
+  shared, but a captured binding is value-boxed at closure creation.
+- `for...in` over an object uses the static field set. It cannot enumerate keys
+  added at runtime, which is consistent with fixed-layout AVM structs.
+- `delete` on an object field sets the slot to `undefined`; it does not remove
+  the field from the layout.
+- A function has a bounded local-register budget; split complex functions into
+  smaller steps.
 
 ## Runtime and target
 
 - Aster is the only target.
-- The VM extension contract in [Targets](targets.md) must be implemented before
-  packages using the newer operations load.
+- Packages using the newer operations require the VM extensions in
+  [Targets](targets.md): nullish values, maps, closures, async, exceptions,
+  template conversion, dynamic arguments, and exponentiation.
 - Defaults and rest parameters require relaxed call arity in the VM.
-- A `finally` block does not run when a return or break leaves a `try` while the
-  finally is active.
 - Async task scheduling, cancellation, and structured concurrency semantics are
-  defined by the VM; the compiler only emits spawn/await operations.
+  defined by the VM; the compiler emits spawn/await operations.
 - The current OS heap may be append-only until the VM collector lands.
 - No debugger integration or source maps yet.
 
@@ -54,6 +53,6 @@ implemented.
 
 - Use a concrete helper function when a generic operation needs a specific
   representation.
-- Use explicit field copies instead of runtime object key enumeration.
-- Use `match` or `switch` on a tag for enum dispatch.
+- Use a class or a tagged enum when a runtime discriminant is needed.
+- Use `for...in` only with a statically known object or a map.
 - Split very large functions to stay within the local-register budget.

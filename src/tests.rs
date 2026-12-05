@@ -583,6 +583,145 @@ fn compiles_null_optional_chaining_and_nullish_coalescing() {
 }
 
 #[test]
+fn compiles_super_constructor_calls() {
+    let source = "
+        class Base {
+            value: number = 1;
+            constructor(start: number) { this.value = start; }
+        }
+
+        class Derived extends Base {
+            constructor(start: number) { super(start + 1); }
+        }
+
+        export function main(): number {
+            const derived = new Derived(2);
+            return derived.value;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_for_in_labeled_loops_and_delete() {
+    let source = "
+        type Point = { x: number, y: number };
+
+        export function main(): number {
+            const point: Point = { x: 1, y: 2 };
+            let count = 0;
+            for (const key in point) {
+                count = count + key.length;
+            }
+
+            const map = new Map<string, number>();
+            map.set(\"a\", 1);
+            const removed = delete map[\"a\"];
+
+            outer: for (let i = 0; i < 3; i = i + 1) {
+                for (let j = 0; j < 3; j = j + 1) {
+                    if (j == 1) { continue outer; }
+                    if (i == 2) { break outer; }
+                    count = count + 1;
+                }
+            }
+            return count + (removed ? 1 : 0);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_tagged_template_literals() {
+    let source = "
+        function tag(strings: string[], value: number): number {
+            return strings[0].length + value;
+        }
+
+        export function main(): number {
+            const result = tag`value=${5}`;
+            return result;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_destructuring_defaults() {
+    let source = "
+        type Point = { x?: number, y?: number };
+
+        export function main(): number {
+            const point: Point = {};
+            const { x = 1, y = 2 } = point;
+            const [a = 3, b = 4] = [];
+            return x + y + a + b;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_non_null_assertions_exponentiation_and_logical_assignment() {
+    let source = "
+        export function main(): number {
+            let value: number | null = null;
+            value ??= 2;
+            let flag = false;
+            flag ||= true;
+            flag &&= true;
+            const power = 2 ** 3;
+            return value! + power + (flag ? 1 : 0);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_interfaces_implements_readonly_and_keyof() {
+    let source = "
+        interface Named { name: string }
+        type NamedKey = keyof Named;
+
+        class User implements Named {
+            readonly name: string;
+            constructor(name: string) { this.name = name; }
+        }
+
+        export function main(): number {
+            const key: NamedKey = \"name\";
+            const user: Named = new User(\"aster\");
+            return user.name.length + key.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn union_member_access_works_when_layouts_agree() {
+    let source = "
+        type A = { id: number, name: string };
+        type B = { id: number, name: string, extra: string };
+        function choose(flag: boolean): A | B {
+            if (flag) { return { id: 1, name: \"a\" }; }
+            return { id: 2, name: \"b\", extra: \"x\" };
+        }
+        export function main(): number {
+            const value = choose(false);
+            return value.id + value.name.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
 fn compiles_optional_method_and_call_chains() {
     let source = "
         class Box {
@@ -634,6 +773,26 @@ fn compiles_classes_construction_and_method_calls() {
             const counter = new Counter(2);
             counter.add(3);
             return counter.value;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_enum_payload_pattern_matching() {
+    let source = "
+        enum Maybe { None, Some(number) }
+
+        function unwrap(value: Maybe): number {
+            match (value) {
+                case Maybe.Some(item): return item;
+                case Maybe.None: return 0;
+            }
+        }
+
+        export function main(): number {
+            return unwrap(Maybe.Some(42));
         }
     ";
     let compiled = compile(source);
@@ -773,6 +932,84 @@ fn compiles_user_modules_and_import_aliases() {
     let bytes = std::fs::read(&output.package).expect("read package");
     Package::parse(&bytes).expect("package parses");
 
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn compiles_user_module_namespace_imports() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-namespace-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        src.join("util.juno"),
+        "export function add(a: number, b: number): number { return a + b; }",
+    )
+    .expect("util");
+    std::fs::write(
+        src.join("main.juno"),
+        "import * as util from \"./util.juno\";\nexport function main(): number { return util.add(1, 2); }",
+    )
+    .expect("main");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn compiles_aliases_of_destructured_and_defaulted_functions() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-alias-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        src.join("util.juno"),
+        "export function greet({ name }: { name: string }, punctuation: string = \"!\"): string { return name + punctuation; }",
+    )
+    .expect("util");
+    std::fs::write(
+        src.join("main.juno"),
+        "import { greet as hello } from \"./util.juno\";\nexport function main(): number { return hello({ name: \"A\" }).length; }",
+    )
+    .expect("main");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
     std::fs::remove_dir_all(&root).ok();
 }
 

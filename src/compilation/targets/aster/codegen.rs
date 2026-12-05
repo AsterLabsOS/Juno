@@ -75,6 +75,9 @@ struct MethodInfo {
 #[derive(Clone, Debug)]
 struct ClassInfo {
     fields: Vec<Field>,
+    defaults: BTreeMap<String, Expr>,
+    readonly: BTreeSet<String>,
+    base: Option<String>,
     constructor: Option<Function>,
     new_function: u32,
     new_params: Vec<Ty>,
@@ -94,6 +97,13 @@ struct EnumInfo {
     name: String,
     variants: BTreeMap<String, VariantInfo>,
     all_simple: bool,
+}
+
+#[derive(Clone, Debug)]
+struct EnumPattern {
+    enum_name: String,
+    variant: String,
+    bindings: Vec<Expr>,
 }
 
 #[derive(Clone, Debug)]
@@ -491,10 +501,37 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
     let new_function = ctx.builder.function(new_signature, REGISTER_COUNT);
 
     let mut methods = BTreeMap::new();
+    let mut readonly = BTreeSet::new();
+    let mut defaults = BTreeMap::new();
     if let Some(base) = &class.base
         && let Some(base_info) = ctx.classes.get(base)
     {
         methods = base_info.methods.clone();
+        readonly = base_info.readonly.clone();
+        defaults = base_info.defaults.clone();
+    }
+    for field in &class.fields {
+        if field.readonly {
+            readonly.insert(field.name.clone());
+        }
+        if let Some(default) = &field.default {
+            defaults.insert(field.name.clone(), default.clone());
+        }
+    }
+    for interface in &class.implements {
+        let interface_ty = types.resolve_with(interface, &env)?;
+        types
+            .assignable(&Ty::Object(fields.clone()), &interface_ty)
+            .map_err(|reason| {
+                Error::new(
+                    class.span,
+                    format!(
+                        "class '{}' does not implement {}: {reason}",
+                        class.name,
+                        interface_ty.name()
+                    ),
+                )
+            })?;
     }
     for method in &class.methods {
         let params = resolve_params(types, &method.params, &env)?;
@@ -525,6 +562,9 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
         class.name.clone(),
         ClassInfo {
             fields,
+            defaults,
+            readonly,
+            base: class.base.clone(),
             constructor: class.constructor.clone(),
             new_function,
             new_params,
@@ -701,6 +741,7 @@ fn pattern_names(pattern: &Pattern, out: &mut BTreeSet<String>) {
         Pattern::Name(name, _) => {
             out.insert(name.clone());
         }
+        Pattern::Default { pattern, .. } => pattern_names(pattern, out),
         Pattern::Object { fields, rest, .. } => {
             for (_, pattern, _) in fields {
                 pattern_names(pattern, out);
@@ -831,6 +872,25 @@ fn free_stmt(
             }
             free.extend(free_block(body, scopes, closures, boxed, key));
             scopes.pop();
+        }
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => {
+            scopes.push(BTreeSet::new());
+            free.extend(free_expr(object, scopes, closures, boxed, key));
+            let mut names = BTreeSet::new();
+            pattern_names(pattern, &mut names);
+            if let Some(scope) = scopes.last_mut() {
+                scope.extend(names);
+            }
+            free.extend(free_block(body, scopes, closures, boxed, key));
+            scopes.pop();
+        }
+        Stmt::Labeled { statement, .. } => {
+            free.extend(free_stmt(statement, scopes, closures, boxed, key));
         }
         Stmt::Switch {
             value,
@@ -996,8 +1056,11 @@ fn free_expr(
             );
             free.extend(captures);
         }
-        Expr::Await { value, .. } => {
+        Expr::Await { value, .. } | Expr::NonNull { value, .. } => {
             free.extend(free_expr(value, scopes, closures, boxed, key));
+        }
+        Expr::Delete { target, .. } => {
+            free.extend(free_expr(target, scopes, closures, boxed, key));
         }
         Expr::Unary { value, .. } => {
             free.extend(free_expr(value, scopes, closures, boxed, key));
@@ -1101,6 +1164,7 @@ impl ModuleContext {
 struct ImportTable {
     named: BTreeMap<String, usize>,
     namespaces: BTreeMap<String, String>,
+    user_namespaces: BTreeSet<String>,
     by_key: BTreeMap<(String, String), usize>,
     linker: BTreeMap<String, usize>,
     entries: Vec<ResolvedImport>,
@@ -1115,7 +1179,16 @@ impl ImportTable {
         program: &Program,
     ) -> Result<(), Error> {
         for import in &program.imports {
+            if import.module == "@user" {
+                if let Some(namespace) = &import.namespace {
+                    self.user_namespaces.insert(namespace.clone());
+                }
+                continue;
+            }
             if import.module.starts_with("./") || import.module.starts_with("../") {
+                if let Some(namespace) = &import.namespace {
+                    self.user_namespaces.insert(namespace.clone());
+                }
                 continue;
             }
             let interface = sdk.interface(&import.module).ok_or_else(|| {
@@ -1374,9 +1447,14 @@ fn avm_type(ty: &Ty) -> Type {
         Ty::String => Type::String,
         Ty::Unit => Type::Unit,
         Ty::Undefined => Type::Unit,
-        Ty::Null | Ty::Any | Ty::Named(_) | Ty::Class(_) | Ty::Enum(_) | Ty::Generic(_) => {
-            Type::AnyRef
-        }
+        Ty::StringLiteral(_) => Type::String,
+        Ty::Null
+        | Ty::Any
+        | Ty::Named(_)
+        | Ty::Class(_)
+        | Ty::Enum(_)
+        | Ty::Generic(_)
+        | Ty::KeyOf(_) => Type::AnyRef,
         Ty::Applied { .. }
         | Ty::Object(_)
         | Ty::Array(_)
@@ -1456,14 +1534,17 @@ struct FnCompiler<'a> {
     scopes: Vec<BTreeMap<String, Var>>,
     next_local: u8,
     temps: u8,
-    labels: u32,
+    next_label: u32,
     breaks: Vec<String>,
     continues: Vec<String>,
+    labels: Vec<(String, String, Option<String>)>,
+    pending_label: Option<String>,
     ret: Ty,
     boxed: BTreeSet<String>,
     env: BTreeMap<String, Ty>,
     arg_offset: u8,
     is_async: bool,
+    allow_readonly: bool,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -1488,14 +1569,17 @@ impl<'a> FnCompiler<'a> {
             scopes: Vec::new(),
             next_local: LOCAL_BASE,
             temps: 0,
-            labels: 0,
+            next_label: 0,
             breaks: Vec::new(),
             continues: Vec::new(),
+            labels: Vec::new(),
+            pending_label: None,
             ret,
             boxed,
             env,
             arg_offset,
             is_async,
+            allow_readonly: false,
         }
     }
 
@@ -1561,6 +1645,9 @@ impl<'a> FnCompiler<'a> {
                 value,
                 span,
             } => {
+                if matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Nullish) {
+                    return self.compile_logical_assign(target, *op, value, *span);
+                }
                 let mut prepared = self.prepare_target(target)?;
                 let (current, current_ty) = self.read_prepared(&prepared)?;
                 let (right, right_ty) = self.expression(value)?;
@@ -1613,11 +1700,13 @@ impl<'a> FnCompiler<'a> {
                     "while condition",
                 )?;
                 self.asm.br_if_not(condition_reg, &end);
+                let label_mark = self.register_label(end.clone(), Some(start.clone()));
                 self.breaks.push(end.clone());
                 self.continues.push(start.clone());
                 let result = self.compile_block(body);
                 self.breaks.pop();
                 self.continues.pop();
+                self.labels.truncate(label_mark);
                 result?;
                 self.asm.jump(&start);
                 self.asm.label(&end);
@@ -1630,11 +1719,13 @@ impl<'a> FnCompiler<'a> {
                 let check = self.fresh_label("do_check");
                 let end = self.fresh_label("do_end");
                 self.asm.label(&start);
+                let label_mark = self.register_label(end.clone(), Some(check.clone()));
                 self.breaks.push(end.clone());
                 self.continues.push(check.clone());
                 let result = self.compile_block(body);
                 self.breaks.pop();
                 self.continues.pop();
+                self.labels.truncate(label_mark);
                 result?;
                 self.asm.label(&check);
                 let (condition_reg, condition_ty) = self.expression(condition)?;
@@ -1669,11 +1760,13 @@ impl<'a> FnCompiler<'a> {
                     self.expect_type(&condition_ty, &Ty::Bool, condition.span(), "for condition")?;
                     self.asm.br_if_not(condition_reg, &end);
                 }
+                let label_mark = self.register_label(end.clone(), Some(update_label.clone()));
                 self.breaks.push(end.clone());
                 self.continues.push(update_label.clone());
                 let result = self.compile_block(body);
                 self.breaks.pop();
                 self.continues.pop();
+                self.labels.truncate(label_mark);
                 result?;
                 self.asm.label(&update_label);
                 if let Some(update) = update {
@@ -1692,6 +1785,22 @@ impl<'a> FnCompiler<'a> {
                 mutable,
                 ..
             } => self.compile_for_of(pattern, iterable, body, *mutable),
+            Stmt::ForIn {
+                pattern,
+                object,
+                body,
+                mutable,
+                ..
+            } => self.compile_for_in(pattern, object, body, *mutable),
+            Stmt::Labeled {
+                label, statement, ..
+            } => {
+                let previous = self.pending_label.take();
+                self.pending_label = Some(label.clone());
+                let result = self.compile_statement(statement);
+                self.pending_label = previous;
+                result
+            }
             Stmt::Switch {
                 value,
                 cases,
@@ -1719,22 +1828,42 @@ impl<'a> FnCompiler<'a> {
                 self.asm.ret();
                 Ok(())
             }
-            Stmt::Break { span } => {
-                let label = self
-                    .breaks
-                    .last()
-                    .cloned()
-                    .ok_or_else(|| Error::new(*span, "`break` outside a loop or switch"))?;
-                self.asm.jump(&label);
+            Stmt::Break { label, span } => {
+                let target = if let Some(label) = label {
+                    self.labels
+                        .iter()
+                        .rev()
+                        .find(|(name, _, _)| name == label)
+                        .map(|(_, target, _)| target.clone())
+                        .ok_or_else(|| {
+                            Error::new(*span, format!("unknown break label '{label}'"))
+                        })?
+                } else {
+                    self.breaks
+                        .last()
+                        .cloned()
+                        .ok_or_else(|| Error::new(*span, "`break` outside a loop or switch"))?
+                };
+                self.asm.jump(&target);
                 Ok(())
             }
-            Stmt::Continue { span } => {
-                let label = self
-                    .continues
-                    .last()
-                    .cloned()
-                    .ok_or_else(|| Error::new(*span, "`continue` outside a loop"))?;
-                self.asm.jump(&label);
+            Stmt::Continue { label, span } => {
+                let target = if let Some(label) = label {
+                    self.labels
+                        .iter()
+                        .rev()
+                        .find(|(name, _, _)| name == label)
+                        .and_then(|(_, _, target)| target.clone())
+                        .ok_or_else(|| {
+                            Error::new(*span, format!("unknown continue label '{label}'"))
+                        })?
+                } else {
+                    self.continues
+                        .last()
+                        .cloned()
+                        .ok_or_else(|| Error::new(*span, "`continue` outside a loop"))?
+                };
+                self.asm.jump(&target);
                 Ok(())
             }
             Stmt::Throw { value, .. } => {
@@ -1792,6 +1921,7 @@ impl<'a> FnCompiler<'a> {
             }
         };
         let start = self.fresh_label("forof_start");
+        let update = self.fresh_label("forof_update");
         let end = self.fresh_label("forof_end");
         self.asm.label(&start);
         let condition = self.alloc_temp()?;
@@ -1825,13 +1955,16 @@ impl<'a> FnCompiler<'a> {
         }
         self.scopes.push(BTreeMap::new());
         self.bind_pattern(pattern, &element_ty, element, mutable)?;
+        let label_mark = self.register_label(end.clone(), Some(update.clone()));
         self.breaks.push(end.clone());
-        self.continues.push(start.clone());
+        self.continues.push(update.clone());
         let result = self.compile_block(body);
         self.breaks.pop();
         self.continues.pop();
+        self.labels.truncate(label_mark);
         result?;
         self.scopes.pop();
+        self.asm.label(&update);
         let one = self.alloc_temp()?;
         self.asm.const_i32(one, 1);
         self.asm.reg3(Op::I32Add, index_local, index_local, one);
@@ -1840,6 +1973,80 @@ impl<'a> FnCompiler<'a> {
         self.scopes.pop();
         self.next_local = local_mark;
         Ok(())
+    }
+
+    fn compile_for_in(
+        &mut self,
+        pattern: &Pattern,
+        object: &Expr,
+        body: &Block,
+        mutable: bool,
+    ) -> Result<(), Error> {
+        let (object_reg, object_ty) = self.expression(object)?;
+        let object_ty = self.resolve(&object_ty)?;
+        if let Ty::Applied { name, .. } = &object_ty
+            && name == "Map"
+        {
+            self.scopes.push(BTreeMap::new());
+            let local_mark = self.next_local;
+            let map_local = self.alloc_local()?;
+            self.asm.reg(Op::Mov, map_local, object_reg);
+            let index_local = self.alloc_local()?;
+            self.asm.const_i32(index_local, 0);
+            let length_local = self.alloc_local()?;
+            self.asm.map_len(length_local, map_local);
+            let start = self.fresh_label("forin_start");
+            let update = self.fresh_label("forin_update");
+            let end = self.fresh_label("forin_end");
+            self.asm.label(&start);
+            let condition = self.alloc_temp()?;
+            self.asm
+                .reg3(Op::I32LtS, condition, index_local, length_local);
+            self.asm.br_if_not(condition, &end);
+            let key = self.alloc_temp()?;
+            self.asm.map_key_at(key, map_local, index_local);
+            self.scopes.push(BTreeMap::new());
+            self.bind_pattern(pattern, &Ty::String, key, mutable)?;
+            let label_mark = self.register_label(end.clone(), Some(update.clone()));
+            self.breaks.push(end.clone());
+            self.continues.push(update.clone());
+            let result = self.compile_block(body);
+            self.breaks.pop();
+            self.continues.pop();
+            self.labels.truncate(label_mark);
+            result?;
+            self.scopes.pop();
+            self.asm.label(&update);
+            let one = self.alloc_temp()?;
+            self.asm.const_i32(one, 1);
+            self.asm.reg3(Op::I32Add, index_local, index_local, one);
+            self.asm.jump(&start);
+            self.asm.label(&end);
+            self.scopes.pop();
+            self.next_local = local_mark;
+            return Ok(());
+        }
+
+        let keys = self.types.keys_of(&object_ty);
+        if keys.is_empty()
+            && !matches!(
+                object_ty,
+                Ty::Object(_) | Ty::Class(_) | Ty::Union(_) | Ty::Any
+            )
+        {
+            return Err(Error::plain(format!(
+                "`for...in` cannot enumerate {}",
+                object_ty.name()
+            )));
+        }
+        let span = object.span();
+        let array = Expr::Array(
+            keys.into_iter()
+                .map(|key| ArrayEntry::Value(Expr::Str(key, span)))
+                .collect(),
+            span,
+        );
+        self.compile_for_of(pattern, &array, body, mutable)
     }
 
     fn compile_switch(
@@ -1858,7 +2065,50 @@ impl<'a> FnCompiler<'a> {
             .map(|_| self.fresh_label("switch_case"))
             .collect();
         let default_label = self.fresh_label("switch_default");
-        for (case, label) in cases.iter().zip(&labels) {
+        let enum_patterns: Vec<Option<EnumPattern>> = if fallthrough {
+            cases.iter().map(|_| None).collect()
+        } else {
+            cases
+                .iter()
+                .map(|case| self.enum_pattern(&case.value))
+                .collect()
+        };
+
+        for (index, (case, label)) in cases.iter().zip(&labels).enumerate() {
+            if let Some(pattern) = &enum_patterns[index] {
+                let info = self
+                    .ctx
+                    .enums
+                    .get(&pattern.enum_name)
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::new(case.span, format!("unknown enum '{}'", pattern.enum_name))
+                    })?;
+                let variant = info.variants.get(&pattern.variant).ok_or_else(|| {
+                    Error::new(
+                        case.span,
+                        format!(
+                            "enum '{}' has no variant '{}'",
+                            pattern.enum_name, pattern.variant
+                        ),
+                    )
+                })?;
+                let mark = self.temps;
+                let tag = if info.all_simple {
+                    value_local
+                } else {
+                    let tag = self.alloc_temp()?;
+                    self.asm.struct_get(tag, value_local, 0);
+                    tag
+                };
+                let ordinal = self.alloc_temp()?;
+                self.asm.const_i32(ordinal, variant.ordinal);
+                let equal = self.alloc_temp()?;
+                self.asm.reg3(Op::I32Eq, equal, tag, ordinal);
+                self.asm.br_if(equal, label);
+                self.temps = mark;
+                continue;
+            }
             let (case_reg, case_ty) = self.expression(&case.value)?;
             let mark = self.temps;
             let equal = self.alloc_temp()?;
@@ -1879,10 +2129,41 @@ impl<'a> FnCompiler<'a> {
         } else {
             self.asm.jump(&end);
         }
+        let label_mark = self.register_label(end.clone(), None);
         self.breaks.push(end.clone());
-        for (case, label) in cases.iter().zip(&labels) {
+        for (index, (case, label)) in cases.iter().zip(&labels).enumerate() {
             self.asm.label(label);
+            self.scopes.push(BTreeMap::new());
+            if let Some(pattern) = &enum_patterns[index] {
+                let payload_types = {
+                    let info = self.ctx.enums.get(&pattern.enum_name).expect("enum exists");
+                    let variant = info.variants.get(&pattern.variant).expect("variant exists");
+                    variant.payload.clone()
+                };
+                for (bind_index, binding) in pattern.bindings.iter().enumerate() {
+                    let Expr::Var(name, span) = binding else {
+                        return Err(Error::new(
+                            binding.span(),
+                            "enum pattern bindings must be simple names",
+                        ));
+                    };
+                    if name == "_" {
+                        continue;
+                    }
+                    let payload_ty = payload_types.get(bind_index).cloned().unwrap_or(Ty::Any);
+                    let payload = self.alloc_temp()?;
+                    self.asm
+                        .struct_get(payload, value_local, (bind_index + 1) as u16);
+                    self.bind_pattern(
+                        &Pattern::Name(name.clone(), *span),
+                        &payload_ty,
+                        payload,
+                        false,
+                    )?;
+                }
+            }
             self.compile_block(&case.body)?;
+            self.scopes.pop();
             if !fallthrough {
                 self.asm.jump(&end);
             }
@@ -1892,8 +2173,45 @@ impl<'a> FnCompiler<'a> {
             self.compile_block(default)?;
         }
         self.breaks.pop();
+        self.labels.truncate(label_mark);
         self.asm.label(&end);
         Ok(())
+    }
+
+    fn enum_pattern(&self, case: &Expr) -> Option<EnumPattern> {
+        let (enum_name, variant, bindings) = match case {
+            Expr::Member { object, name, .. } => {
+                let Expr::Var(enum_name, _) = object.as_ref() else {
+                    return None;
+                };
+                (enum_name.clone(), name.clone(), Vec::new())
+            }
+            Expr::Call { callee, args, .. } => {
+                let Expr::Member { object, name, .. } = callee.as_ref() else {
+                    return None;
+                };
+                let Expr::Var(enum_name, _) = object.as_ref() else {
+                    return None;
+                };
+                let bindings = args
+                    .iter()
+                    .filter_map(|arg| match arg {
+                        CallArg::Value(value) => Some(value.clone()),
+                        CallArg::Spread(..) => None,
+                    })
+                    .collect();
+                (enum_name.clone(), name.clone(), bindings)
+            }
+            _ => return None,
+        };
+        if !self.ctx.enums.contains_key(&enum_name) {
+            return None;
+        }
+        Some(EnumPattern {
+            enum_name,
+            variant,
+            bindings,
+        })
     }
 
     fn compile_try(
@@ -2026,6 +2344,11 @@ impl<'a> FnCompiler<'a> {
                 ..
             } => self.ternary(condition, then_value, else_value),
             Expr::Closure { id, .. } => self.closure(*id),
+            Expr::NonNull { value, .. } => {
+                let (reg, ty) = self.expression(value)?;
+                Ok((reg, non_nullish(&ty).unwrap_or(Ty::Any)))
+            }
+            Expr::Delete { target, .. } => self.delete(target),
             Expr::Await { value, span } => {
                 if !self.is_async {
                     return Err(Error::new(
@@ -2457,7 +2780,7 @@ impl<'a> FnCompiler<'a> {
                     self.asm.array_len(dest, object_reg);
                     return Ok((dest, Ty::Int));
                 }
-                Ty::String => {
+                Ty::String | Ty::StringLiteral(_) => {
                     self.asm.string_len(dest, object_reg);
                     return Ok((dest, Ty::Int));
                 }
@@ -2548,7 +2871,7 @@ impl<'a> FnCompiler<'a> {
                     Ty::Union(vec![args.get(1).cloned().unwrap_or(Ty::Any), Ty::Undefined]),
                 ))
             }
-            Ty::String => {
+            Ty::String | Ty::StringLiteral(_) => {
                 self.expect_type(index_ty, &Ty::Int, span, "string index")?;
                 self.asm.reg3(Op::StringByteAt, dest, object_reg, index_reg);
                 Ok((dest, Ty::Int))
@@ -2749,6 +3072,19 @@ impl<'a> FnCompiler<'a> {
                     return Ok(CallTarget::Import(index));
                 }
             } else if path.len() == 2 {
+                if self.ctx.imports.user_namespaces.contains(&path[0]) {
+                    let name = &path[1];
+                    if let Some(function) = self.functions.get(name) {
+                        return Ok(CallTarget::Local(function.clone()));
+                    }
+                    return Err(Error::new(
+                        callee.span(),
+                        format!(
+                            "user module namespace '{}' has no function '{name}'",
+                            path[0]
+                        ),
+                    ));
+                }
                 if let Some(module) = self.ctx.imports.namespaces.get(&path[0]).cloned() {
                     let index = self.resolve_interface(&module, &path[1], callee.span())?;
                     return Ok(CallTarget::Import(index));
@@ -3370,6 +3706,104 @@ impl<'a> FnCompiler<'a> {
         Ok((dest, ty))
     }
 
+    fn delete(&mut self, target: &Expr) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        match target {
+            Expr::Member { object, name, span } => {
+                let (object_reg, object_ty) = self.expression(object)?;
+                let object_ty = self.resolve(&object_ty)?;
+                let (index, _) = self.field(&object_ty, name, *span)?;
+                let unit = self.alloc_temp()?;
+                self.asm.const_unit(unit);
+                self.asm.struct_set(object_reg, unit, index as u16);
+                self.const_bool(dest, true)?;
+            }
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => {
+                let (object_reg, object_ty) = self.expression(object)?;
+                let object_ty = self.resolve(&object_ty)?;
+                let (index_reg, index_ty) = self.expression(index)?;
+                match &object_ty {
+                    Ty::Applied { name, .. } if name == "Map" => {
+                        self.asm.map_delete(dest, object_reg, index_reg);
+                    }
+                    Ty::Array(_) => {
+                        self.expect_type(&index_ty, &Ty::Int, *span, "array index")?;
+                        let unit = self.alloc_temp()?;
+                        self.asm.const_unit(unit);
+                        self.asm.array_set(object_reg, index_reg, unit);
+                        self.const_bool(dest, true)?;
+                    }
+                    other => {
+                        return Err(Error::new(
+                            *span,
+                            format!("cannot delete from {}", other.name()),
+                        ));
+                    }
+                }
+            }
+            other => {
+                return Err(Error::new(
+                    other.span(),
+                    "`delete` needs an object field or collection entry",
+                ));
+            }
+        }
+        self.temps = mark + 1;
+        Ok((dest, Ty::Bool))
+    }
+
+    fn compile_logical_assign(
+        &mut self,
+        target: &Expr,
+        op: BinaryOp,
+        value: &Expr,
+        span: Span,
+    ) -> Result<(), Error> {
+        let mark = self.temps;
+        let mut prepared = self.prepare_target(target)?;
+        let (current, current_ty) = self.read_prepared(&prepared)?;
+        let skip = self.fresh_label("logical_assign_skip");
+        let end = self.fresh_label("logical_assign_end");
+        match op {
+            BinaryOp::And => {
+                self.expect_type(&current_ty, &Ty::Bool, span, "&&= target")?;
+                self.asm.br_if_not(current, &skip);
+                let (reg, ty) = self.expression(value)?;
+                self.expect_type(&ty, &Ty::Bool, value.span(), "&&= value")?;
+                self.write_prepared(&mut prepared, reg)?;
+            }
+            BinaryOp::Or => {
+                self.expect_type(&current_ty, &Ty::Bool, span, "||= target")?;
+                self.asm.br_if(current, &skip);
+                let (reg, ty) = self.expression(value)?;
+                self.expect_type(&ty, &Ty::Bool, value.span(), "||= value")?;
+                self.write_prepared(&mut prepared, reg)?;
+            }
+            BinaryOp::Nullish => {
+                let nullish = self.alloc_temp()?;
+                self.asm.is_nullish(nullish, current);
+                self.asm.br_if_not(nullish, &skip);
+                let target_ty = prepared.ty().clone();
+                let (reg, ty) = self.expression(value)?;
+                self.check_assign(&ty, &target_ty, value.span(), "??= value")?;
+                let reg = self.coerce(reg, &ty, &target_ty)?;
+                self.write_prepared(&mut prepared, reg)?;
+            }
+            _ => unreachable!(),
+        }
+        self.asm.jump(&end);
+        self.asm.label(&skip);
+        self.asm.jump(&end);
+        self.asm.label(&end);
+        self.temps = mark;
+        Ok(())
+    }
+
     fn update(
         &mut self,
         target: &Expr,
@@ -3420,6 +3854,16 @@ impl<'a> FnCompiler<'a> {
             Expr::Member { object, name, span } => {
                 let (object_reg, object_ty) = self.expression(object)?;
                 let object_ty = self.resolve(&object_ty)?;
+                if !self.allow_readonly
+                    && let Ty::Class(class_name) = &object_ty
+                    && let Some(class) = self.ctx.classes.get(class_name)
+                    && class.readonly.contains(name)
+                {
+                    return Err(Error::new(
+                        *span,
+                        format!("cannot assign to readonly field '{name}'"),
+                    ));
+                }
                 let (index, field_ty) = self.field(&object_ty, name, *span)?;
                 Ok(PreparedTarget::Member {
                     object: object_reg,
@@ -3563,7 +4007,12 @@ impl<'a> FnCompiler<'a> {
         }
         let numeric = matches!(left, Ty::Int | Ty::Long | Ty::Float);
         match op {
-            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+            BinaryOp::Add
+            | BinaryOp::Sub
+            | BinaryOp::Mul
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::Pow => {
                 if left == &Ty::String && op == BinaryOp::Add {
                     self.asm.reg3(Op::StringConcat, dest, a, b);
                     return Ok(Ty::String);
@@ -3583,15 +4032,18 @@ impl<'a> FnCompiler<'a> {
                     (Ty::Int, BinaryOp::Mul) => Op::I32Mul,
                     (Ty::Int, BinaryOp::Div) => Op::I32DivS,
                     (Ty::Int, BinaryOp::Rem) => Op::I32RemS,
+                    (Ty::Int, BinaryOp::Pow) => Op::I32Pow,
                     (Ty::Long, BinaryOp::Add) => Op::I64Add,
                     (Ty::Long, BinaryOp::Sub) => Op::I64Sub,
                     (Ty::Long, BinaryOp::Mul) => Op::I64Mul,
                     (Ty::Long, BinaryOp::Div) => Op::I64DivS,
                     (Ty::Long, BinaryOp::Rem) => Op::I64RemS,
+                    (Ty::Long, BinaryOp::Pow) => Op::I64Pow,
                     (Ty::Float, BinaryOp::Add) => Op::F64Add,
                     (Ty::Float, BinaryOp::Sub) => Op::F64Sub,
                     (Ty::Float, BinaryOp::Mul) => Op::F64Mul,
                     (Ty::Float, BinaryOp::Div) => Op::F64Div,
+                    (Ty::Float, BinaryOp::Pow) => Op::F64Pow,
                     _ => unreachable!(),
                 };
                 self.asm.reg3(instruction, dest, a, b);
@@ -3641,7 +4093,19 @@ impl<'a> FnCompiler<'a> {
                         self.asm
                             .reg3(if equal { Op::F64Eq } else { Op::F64Ne }, dest, a, b);
                     }
-                    Ty::String => {
+                    Ty::String | Ty::StringLiteral(_) => {
+                        self.asm.reg3(Op::StringEq, dest, a, b);
+                        if !equal {
+                            let inverted = self.alloc_temp()?;
+                            self.bool_not(inverted, dest)?;
+                            self.asm.reg(Op::Mov, dest, inverted);
+                        }
+                    }
+                    Ty::Union(parts)
+                        if parts
+                            .iter()
+                            .all(|part| matches!(part, Ty::String | Ty::StringLiteral(_))) =>
+                    {
                         self.asm.reg3(Op::StringEq, dest, a, b);
                         if !equal {
                             let inverted = self.alloc_temp()?;
@@ -3679,7 +4143,11 @@ impl<'a> FnCompiler<'a> {
                         let literal = equal;
                         self.const_bool(dest, literal)?;
                     }
-                    Ty::Named(_) | Ty::Generic(_) | Ty::Intersection(_) | Ty::Union(_) => {
+                    Ty::Named(_)
+                    | Ty::Generic(_)
+                    | Ty::KeyOf(_)
+                    | Ty::Intersection(_)
+                    | Ty::Union(_) => {
                         self.asm.reg3(Op::RefEq, dest, a, b);
                         if !equal {
                             let inverted = self.alloc_temp()?;
@@ -3852,6 +4320,7 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn compile_class_new(&mut self, info: &ClassInfo, class: &ClassDecl) -> Result<(), Error> {
+        self.allow_readonly = true;
         self.scopes.push(BTreeMap::new());
         let this_reg = self.alloc_temp()?;
         let type_index = self.ctx.struct_type(info.fields.len())?;
@@ -3867,19 +4336,12 @@ impl<'a> FnCompiler<'a> {
                 boxed: self.boxed.contains("this"),
             },
         )?;
-        // Field defaults.
-        for field in &info.fields {
-            if let Some(class_field) = class.fields.iter().find(|f| f.name == field.name)
-                && let Some(default) = &class_field.default
-            {
+        // Field defaults, including inherited fields.
+        for (index, field) in info.fields.iter().enumerate() {
+            if let Some(default) = info.defaults.get(&field.name) {
                 let (reg, actual) = self.expression(default)?;
                 self.check_assign(&actual, &field.ty, default.span(), "field default")?;
                 let reg = self.coerce(reg, &actual, &field.ty)?;
-                let index = info
-                    .fields
-                    .iter()
-                    .position(|candidate| candidate.name == field.name)
-                    .expect("field");
                 self.asm.struct_set(this_local, reg, index as u16);
             }
         }
@@ -3887,10 +4349,73 @@ impl<'a> FnCompiler<'a> {
             && let Some(body) = &constructor.body
         {
             self.compile_parameters(&constructor.params)?;
-            self.compile_block(body)?;
+            let mut statements = body.statements.clone();
+            let mut super_args = None;
+            if let Some(Stmt::Expr(Expr::Call { callee, args, .. })) = statements.first()
+                && matches!(callee.as_ref(), Expr::Var(name, _) if name == "super")
+            {
+                super_args = Some(args.clone());
+                statements.remove(0);
+            }
+            if let Some(base) = &info.base {
+                let base_info = self.ctx.classes[base].clone();
+                self.compile_super(&base_info, super_args.as_deref().unwrap_or(&[]))?;
+            } else if super_args.is_some() {
+                return Err(Error::new(
+                    constructor.span,
+                    "`super(...)` requires a base class",
+                ));
+            }
+            self.compile_block(&Block {
+                statements,
+                span: body.span,
+            })?;
+        } else if let Some(base) = &info.base {
+            let base_info = self.ctx.classes[base].clone();
+            self.compile_super(&base_info, &[])?;
         }
         self.asm.reg(Op::Mov, 0, this_local);
         self.asm.ret();
+        Ok(())
+    }
+
+    fn compile_super(&mut self, base: &ClassInfo, args: &[CallArg]) -> Result<(), Error> {
+        let Some(constructor) = &base.constructor else {
+            if !args.is_empty() {
+                return Err(Error::plain("the base class has no constructor to call"));
+            }
+            return Ok(());
+        };
+        let Some(body) = &constructor.body else {
+            return Ok(());
+        };
+        self.scopes.push(BTreeMap::new());
+        for (index, param) in constructor.params.iter().enumerate() {
+            if param.rest {
+                return Err(Error::new(
+                    param.span,
+                    "rest parameters in a base constructor are not supported",
+                ));
+            }
+            let ty = self.resolve(&param.ty)?;
+            let value = if let Some(CallArg::Value(argument)) = args.get(index) {
+                let (reg, actual) = self.expression(argument)?;
+                self.check_assign(&actual, &ty, argument.span(), "super argument")?;
+                self.coerce(reg, &actual, &ty)?
+            } else if let Some(default) = &param.default {
+                let (reg, actual) = self.expression(default)?;
+                self.check_assign(&actual, &ty, default.span(), "super default")?;
+                self.coerce(reg, &actual, &ty)?
+            } else {
+                return Err(Error::new(
+                    constructor.span,
+                    format!("missing super argument {}", index + 1),
+                ));
+            };
+            self.bind_pattern(&param.pattern, &ty, value, false)?;
+        }
+        self.compile_block(body)?;
+        self.scopes.pop();
         Ok(())
     }
 
@@ -3966,7 +4491,7 @@ impl<'a> FnCompiler<'a> {
                 self.const_bool(0, false)?;
                 self.asm.ret();
             }
-            Ty::String => {
+            Ty::String | Ty::StringLiteral(_) => {
                 let value = self.string_literal("")?;
                 self.asm.reg(Op::Mov, 0, value);
                 self.asm.ret();
@@ -3975,6 +4500,7 @@ impl<'a> FnCompiler<'a> {
             | Ty::Object(_)
             | Ty::Array(_)
             | Ty::Named(_)
+            | Ty::KeyOf(_)
             | Ty::Class(_)
             | Ty::Enum(_)
             | Ty::Applied { .. }
@@ -4062,6 +4588,35 @@ impl<'a> FnCompiler<'a> {
             Pattern::Name(name, span) => self
                 .define_value(name, ty.clone(), mutable, value)
                 .map_err(|error| Error::at(span.line, span.column, error.message)),
+            Pattern::Default {
+                pattern: inner,
+                value: default,
+                ..
+            } => {
+                let mark = self.temps;
+                let dest = self.alloc_temp()?;
+                let nullish = self.alloc_temp()?;
+                self.asm.is_nullish(nullish, value);
+                let default_label = self.fresh_label("pattern_default");
+                let end_label = self.fresh_label("pattern_default_end");
+                self.asm.br_if(nullish, &default_label);
+                self.asm.reg(Op::Mov, dest, value);
+                self.asm.jump(&end_label);
+                self.asm.label(&default_label);
+                let (reg, actual) = self.expression(default)?;
+                self.check_assign(&actual, ty, default.span(), "destructuring default")?;
+                let reg = self.coerce(reg, &actual, ty)?;
+                self.asm.reg(Op::Mov, dest, reg);
+                self.asm.label(&end_label);
+                let bind_ty = if *ty == Ty::Any {
+                    actual
+                } else {
+                    non_nullish(ty).unwrap_or_else(|| ty.clone())
+                };
+                let result = self.bind_pattern(inner, &bind_ty, dest, mutable);
+                self.temps = mark;
+                result
+            }
             Pattern::Object { fields, rest, span } => {
                 let object_ty = self.resolve(ty)?;
                 let Ty::Object(object_fields) = &object_ty else {
@@ -4072,6 +4627,16 @@ impl<'a> FnCompiler<'a> {
                 };
                 for (name, pattern, field_span) in fields {
                     let Some((index, field_ty)) = self.types.field(&object_ty, name) else {
+                        if let Pattern::Default {
+                            pattern: inner,
+                            value: default,
+                            ..
+                        } = pattern
+                        {
+                            let (reg, actual) = self.expression(default)?;
+                            self.bind_pattern(inner, &actual, reg, mutable)?;
+                            continue;
+                        }
                         return Err(Error::new(
                             *field_span,
                             format!("type {} has no field '{name}'", object_ty.name()),
@@ -4120,11 +4685,22 @@ impl<'a> FnCompiler<'a> {
                         ));
                     }
                 };
+                let length = self.alloc_temp()?;
+                self.asm.array_len(length, value);
                 for (index, pattern) in elements.iter().enumerate() {
                     let index_reg = self.alloc_temp()?;
                     self.asm.const_i32(index_reg, index as i32);
+                    let has = self.alloc_temp()?;
+                    self.asm.reg3(Op::I32LtS, has, index_reg, length);
                     let element = self.alloc_temp()?;
+                    let missing = self.fresh_label("pattern_missing");
+                    let end = self.fresh_label("pattern_element");
+                    self.asm.br_if_not(has, &missing);
                     self.asm.array_get(element, value, index_reg);
+                    self.asm.jump(&end);
+                    self.asm.label(&missing);
+                    self.asm.const_unit(element);
+                    self.asm.label(&end);
                     self.bind_pattern(pattern, &element_ty, element, mutable)?;
                 }
                 if let Some(rest) = rest {
@@ -4276,44 +4852,85 @@ impl<'a> FnCompiler<'a> {
         }
         match (&from, &to) {
             (Ty::Object(from_fields), Ty::Object(to_fields)) => {
-                if shape_equal(from_fields, to_fields) {
-                    return Ok(reg);
-                }
-                let mark = self.temps;
-                let type_index = self.ctx.struct_type(to_fields.len())?;
-                let dest = self.alloc_temp()?;
-                self.asm.struct_new(dest, type_index);
-                for (index, field) in to_fields.iter().enumerate() {
-                    let source = from_fields
-                        .iter()
-                        .position(|candidate| candidate.name == field.name)
-                        .ok_or_else(|| {
-                            Error::plain(format!(
-                                "cannot reshape object: missing field '{}'",
-                                field.name
-                            ))
-                        })?;
-                    let source_ty = from_fields[source].ty.clone();
-                    let target_ty = field.ty.clone();
-                    let value = self.alloc_temp()?;
-                    self.asm.struct_get(value, reg, source as u16);
-                    let value = self.coerce(value, &source_ty, &target_ty)?;
-                    self.asm.struct_set(dest, value, index as u16);
-                    self.temps = mark + 1;
-                }
-                Ok(dest)
+                self.coerce_object(reg, from_fields, to_fields)
+            }
+            (Ty::Class(class_name), Ty::Object(to_fields)) => {
+                let from_fields = self
+                    .ctx
+                    .classes
+                    .get(class_name)
+                    .ok_or_else(|| Error::plain(format!("unknown class '{class_name}'")))?
+                    .fields
+                    .clone();
+                self.coerce_object(reg, &from_fields, to_fields)
+            }
+            (Ty::StringLiteral(_), Ty::String) | (Ty::String, Ty::StringLiteral(_)) => Ok(reg),
+            (Ty::Union(parts), Ty::String)
+                if parts
+                    .iter()
+                    .all(|part| matches!(part, Ty::String | Ty::StringLiteral(_))) =>
+            {
+                Ok(reg)
             }
             (Ty::Array(_), Ty::Array(_)) => Ok(reg),
             (Ty::Class(_), Ty::Class(_)) | (Ty::Enum(_), Ty::Enum(_)) => Ok(reg),
             (Ty::Function { .. }, Ty::Function { .. }) => Ok(reg),
             (Ty::Applied { .. }, Ty::Applied { .. }) => Ok(reg),
-            (_, Ty::Union(_)) | (Ty::Union(_), _) => Ok(reg),
+            (_, Ty::Union(parts)) => {
+                if let Some(first) = parts
+                    .iter()
+                    .find(|part| matches!(part, Ty::Object(_) | Ty::Class(_)))
+                {
+                    self.coerce(reg, &from, first)
+                } else {
+                    Ok(reg)
+                }
+            }
+            (Ty::Union(_), _) => Ok(reg),
             _ => Err(Error::plain(format!(
                 "cannot coerce {} to {}",
                 from.name(),
                 to.name()
             ))),
         }
+    }
+
+    fn coerce_object(
+        &mut self,
+        reg: u8,
+        from_fields: &[Field],
+        to_fields: &[Field],
+    ) -> Result<u8, Error> {
+        if shape_equal(from_fields, to_fields) {
+            return Ok(reg);
+        }
+        let mark = self.temps;
+        let type_index = self.ctx.struct_type(to_fields.len())?;
+        let dest = self.alloc_temp()?;
+        self.asm.struct_new(dest, type_index);
+        for (index, field) in to_fields.iter().enumerate() {
+            let source = from_fields
+                .iter()
+                .position(|candidate| candidate.name == field.name);
+            let value = self.alloc_temp()?;
+            let value = if let Some(source) = source {
+                let source_ty = from_fields[source].ty.clone();
+                let target_ty = field.ty.clone();
+                self.asm.struct_get(value, reg, source as u16);
+                self.coerce(value, &source_ty, &target_ty)?
+            } else if field.optional {
+                self.asm.const_unit(value);
+                value
+            } else {
+                return Err(Error::plain(format!(
+                    "cannot reshape object: missing field '{}'",
+                    field.name
+                )));
+            };
+            self.asm.struct_set(dest, value, index as u16);
+            self.temps = mark + 1;
+        }
+        Ok(dest)
     }
 
     fn alloc_local(&mut self) -> Result<u8, Error> {
@@ -4339,8 +4956,16 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn fresh_label(&mut self, prefix: &str) -> String {
-        self.labels += 1;
-        format!("{prefix}_{}", self.labels)
+        self.next_label += 1;
+        format!("{prefix}_{}", self.next_label)
+    }
+
+    fn register_label(&mut self, break_target: String, continue_target: Option<String>) -> usize {
+        let mark = self.labels.len();
+        if let Some(label) = self.pending_label.take() {
+            self.labels.push((label, break_target, continue_target));
+        }
+        mark
     }
 
     fn infer_expr_type(&self, expression: &Expr) -> Option<Ty> {

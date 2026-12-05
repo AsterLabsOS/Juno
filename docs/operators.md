@@ -8,11 +8,13 @@ a - b
 a * b
 a / b
 a % b
+a ** b
 ```
 
 Operands must have the same type. There is no implicit coercion. `+` on two
-strings concatenates. `%` is not defined for `float`. Division by zero traps in
-the VM.
+strings concatenates. `%` is not defined for `float`. `**` is exponentiation and
+is right-associative (`2 ** 3 ** 2` is `2 ** 9`). Division by zero traps in the
+VM.
 
 ## Bitwise
 
@@ -72,6 +74,15 @@ callback?.()
 
 An optional chain short-circuits the rest of the chain when the base is nullish.
 
+A non-null assertion removes `null` and `undefined` from the static type:
+
+```juno
+const value: number = maybeNumber!;
+```
+
+It is a compile-time assertion only; accessing a nullish runtime value still
+traps.
+
 ## Ternary
 
 ```juno
@@ -95,9 +106,15 @@ a ^= b;
 a <<= b;
 a >>= b;
 a >>>= b;
+a **= b;
+a ??= b;
+a &&= b;
+a ||= b;
 ```
 
-The target is evaluated once.
+The target is evaluated once. `??=` writes the right side only when the current
+value is nullish. `&&=` writes only when the current value is truthy, and `||=`
+writes only when it is falsy.
 
 ## Increment and decrement
 
@@ -127,7 +144,8 @@ From lowest to highest:
 10. `<<`, `>>`, `>>>`
 11. `+`, `-`
 12. `*`, `/`, `%`
-13. unary `-`, `!`, `~`, `await`, `++`, `--`
-14. member access, indexing, calls
+13. `**` (right-associative)
+14. unary `-`, `!`, `~`, `await`, `++`, `--`
+15. member access, indexing, calls, non-null `!`
 
 Use parentheses when in doubt.

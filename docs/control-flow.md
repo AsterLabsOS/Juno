@@ -69,6 +69,33 @@ for (const [key, value] of map) {
 
 The binding may be a destructuring pattern.
 
+## `for...in`
+
+```juno
+for (const key in object) {
+  write(key);
+}
+```
+
+Objects use their static field set; maps yield their keys.
+
+## Labels
+
+```juno
+outer: for (const row of rows) {
+  for (const cell of row) {
+    if (cell == target) {
+      continue outer;
+    }
+    if (cell == stop) {
+      break outer;
+    }
+  }
+}
+```
+
+`break label` and `continue label` target the labelled loop or switch.
+
 ## `switch`
 
 ```juno

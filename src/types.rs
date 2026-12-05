@@ -168,6 +168,20 @@ impl TypeTable {
                 .get(name)
                 .cloned()
                 .ok_or_else(|| Error::plain(format!("unbound generic type parameter '{name}'"))),
+            Ty::StringLiteral(value) => Ok(Ty::StringLiteral(value.clone())),
+            Ty::KeyOf(inner) => {
+                let inner = self.resolve_inner(inner, env, seen)?;
+                let mut keys = self.keys_of(&inner);
+                keys.sort();
+                keys.dedup();
+                if keys.is_empty() {
+                    Ok(Ty::String)
+                } else if keys.len() == 1 {
+                    Ok(Ty::StringLiteral(keys.pop().expect("one key")))
+                } else {
+                    Ok(Ty::Union(keys.into_iter().map(Ty::StringLiteral).collect()))
+                }
+            }
             Ty::Applied { name, args } => {
                 let args = args
                     .iter()
@@ -344,6 +358,21 @@ impl TypeTable {
                 .enumerate()
                 .find(|(_, field)| field.name == name)
                 .map(|(index, field)| (index, field.ty.clone())),
+            Ty::Union(parts) => {
+                // Union values are normalised to the first object member's
+                // layout by `coerce`, so its field index is the runtime index.
+                let first = parts
+                    .iter()
+                    .find(|part| matches!(part, Ty::Object(_) | Ty::Class(_)))?;
+                let (index, ty) = self.field(first, name)?;
+                for part in parts {
+                    if matches!(part, Ty::Null | Ty::Undefined) {
+                        continue;
+                    }
+                    self.field(part, name)?;
+                }
+                Some((index, ty))
+            }
             _ => None,
         }
     }
@@ -365,7 +394,48 @@ impl TypeTable {
                 .enum_fields
                 .get(enum_name)
                 .map(|fields| fields.iter().any(|field| field.name == name)),
+            Ty::Union(parts) => {
+                let mut optional = false;
+                for part in parts {
+                    if matches!(part, Ty::Null | Ty::Undefined) {
+                        continue;
+                    }
+                    let value = self.field_optional(part, name)?;
+                    optional = optional || value;
+                }
+                Some(optional)
+            }
             _ => None,
+        }
+    }
+
+    pub fn keys_of(&self, ty: &Ty) -> Vec<String> {
+        match ty {
+            Ty::Object(fields) => fields.iter().map(|field| field.name.clone()).collect(),
+            Ty::Class(name) => self
+                .class_fields
+                .get(name)
+                .map(|fields| fields.iter().map(|field| field.name.clone()).collect())
+                .unwrap_or_default(),
+            Ty::Enum(name) => self
+                .enums
+                .get(name)
+                .map(|enumeration| {
+                    enumeration
+                        .variants
+                        .iter()
+                        .map(|variant| variant.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Ty::Union(parts) => {
+                let mut keys = Vec::new();
+                for part in parts {
+                    keys.extend(self.keys_of(part));
+                }
+                keys
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -395,6 +465,26 @@ impl TypeTable {
             return Ok(());
         }
         match (from, to) {
+            (Ty::Class(class_name), Ty::Object(to)) => {
+                let from = self
+                    .class_fields
+                    .get(class_name)
+                    .ok_or_else(|| format!("unknown class '{class_name}'"))?;
+                for expected in to {
+                    let Some(actual) = from.iter().find(|field| field.name == expected.name) else {
+                        if expected.optional {
+                            continue;
+                        }
+                        return Err(format!("missing field '{}'", expected.name));
+                    };
+                    if actual.optional && !expected.optional {
+                        return Err(format!("field '{}' may be undefined", expected.name));
+                    }
+                    self.assignable_resolved(&actual.ty, &expected.ty)
+                        .map_err(|reason| format!("field '{}': {reason}", expected.name))?;
+                }
+                Ok(())
+            }
             (Ty::Object(from), Ty::Object(to)) => {
                 for expected in to {
                     let Some(actual) = from.iter().find(|field| field.name == expected.name) else {
@@ -417,6 +507,16 @@ impl TypeTable {
             (Ty::Array(_), Ty::Array(_)) => {
                 Err(format!("cannot assign {} to {}", from.name(), to.name()))
             }
+            (Ty::StringLiteral(_), Ty::String) => Ok(()),
+            (Ty::String, Ty::StringLiteral(_)) => Ok(()),
+            (Ty::StringLiteral(a), Ty::StringLiteral(b)) => {
+                if a == b {
+                    Ok(())
+                } else {
+                    Err(format!("string literal \"{a}\" is not \"{b}\""))
+                }
+            }
+            (Ty::KeyOf(_), _) | (_, Ty::KeyOf(_)) => Err("unresolved `keyof` type".to_string()),
             (Ty::Class(a), Ty::Class(b)) => {
                 if a == b {
                     Ok(())
@@ -466,6 +566,7 @@ impl TypeTable {
     pub fn bind_pattern(patterns: &Pattern, ty: &Ty, out: &mut Vec<(String, Ty, Span)>) {
         match patterns {
             Pattern::Name(name, span) => out.push((name.clone(), ty.clone(), *span)),
+            Pattern::Default { pattern, .. } => Self::bind_pattern(pattern, ty, out),
             Pattern::Object { fields, rest, .. } => {
                 if let Ty::Object(object_fields) = ty {
                     for (name, pattern, span) in fields {

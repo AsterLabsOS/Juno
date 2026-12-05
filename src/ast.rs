@@ -51,6 +51,8 @@ pub enum Ty {
     Class(String),
     Enum(String),
     Generic(String),
+    StringLiteral(String),
+    KeyOf(Box<Ty>),
     Applied { name: String, args: Vec<Ty> },
     Object(Vec<Field>),
     Array(Box<Ty>),
@@ -91,6 +93,8 @@ impl Ty {
             Self::Class(name) => name.clone(),
             Self::Enum(name) => name.clone(),
             Self::Generic(name) => name.clone(),
+            Self::StringLiteral(value) => format!("\"{value}\""),
+            Self::KeyOf(inner) => format!("keyof {}", inner.name()),
             Self::Applied { name, args } => {
                 let inner = args.iter().map(Ty::name).collect::<Vec<_>>().join(", ");
                 format!("{name}<{inner}>")
@@ -133,6 +137,11 @@ impl Ty {
 #[derive(Clone, Debug)]
 pub enum Pattern {
     Name(String, Span),
+    Default {
+        pattern: Box<Pattern>,
+        value: Expr,
+        span: Span,
+    },
     Object {
         fields: Vec<(String, Pattern, Span)>,
         rest: Option<Box<Pattern>>,
@@ -149,13 +158,16 @@ impl Pattern {
     pub fn span(&self) -> Span {
         match self {
             Self::Name(_, span) => *span,
-            Self::Object { span, .. } | Self::Array { span, .. } => *span,
+            Self::Default { span, .. } | Self::Object { span, .. } | Self::Array { span, .. } => {
+                *span
+            }
         }
     }
 
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Name(name, _) => Some(name),
+            Self::Default { pattern, .. } => pattern.name(),
             _ => None,
         }
     }
@@ -242,6 +254,7 @@ pub struct ClassField {
     pub name: String,
     pub ty: Ty,
     pub mutable: bool,
+    pub readonly: bool,
     pub default: Option<Expr>,
     pub span: Span,
 }
@@ -251,6 +264,7 @@ pub struct ClassDecl {
     pub name: String,
     pub type_params: Vec<String>,
     pub base: Option<String>,
+    pub implements: Vec<Ty>,
     pub fields: Vec<ClassField>,
     pub constructor: Option<Function>,
     pub methods: Vec<Function>,
@@ -323,6 +337,19 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    ForIn {
+        pattern: Pattern,
+        mutable: bool,
+        ty: Option<Ty>,
+        object: Expr,
+        body: Block,
+        span: Span,
+    },
+    Labeled {
+        label: String,
+        statement: Box<Stmt>,
+        span: Span,
+    },
     Switch {
         value: Expr,
         cases: Vec<SwitchCase>,
@@ -335,9 +362,11 @@ pub enum Stmt {
         span: Span,
     },
     Break {
+        label: Option<String>,
         span: Span,
     },
     Continue {
+        label: Option<String>,
         span: Span,
     },
     Throw {
@@ -437,6 +466,14 @@ pub enum Expr {
         value: Box<Expr>,
         span: Span,
     },
+    NonNull {
+        value: Box<Expr>,
+        span: Span,
+    },
+    Delete {
+        target: Box<Expr>,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         value: Box<Expr>,
@@ -491,6 +528,8 @@ impl Expr {
             | Self::Ternary { span, .. }
             | Self::Closure { span, .. }
             | Self::Await { span, .. }
+            | Self::NonNull { span, .. }
+            | Self::Delete { span, .. }
             | Self::Unary { span, .. }
             | Self::Update { span, .. }
             | Self::Binary { span, .. } => *span,
@@ -518,6 +557,7 @@ pub enum BinaryOp {
     Mul,
     Div,
     Rem,
+    Pow,
     Eq,
     Ne,
     Lt,

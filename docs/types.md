@@ -29,7 +29,18 @@ type User = {
   id: number,
   name: string,
 };
+
+interface Named {
+  name: string,
+}
 ```
+
+`interface` is an object type alias. A class can declare `implements Named`; the
+compiler checks that its fields satisfy the interface.
+
+`readonly` is accepted on class fields and enforced on assignment outside the
+constructor. `readonly` on object type fields is parsed for source compatibility
+but is not enforced yet.
 
 Object types are structural: any value with the required fields is assignable.
 
@@ -82,6 +93,17 @@ narrow before using member-only operations.
 
 `any` is assignable to and from every type. This is the dynamic escape hatch; it
 does not insert runtime checks.
+
+Union member access is allowed when every non-nullish member has the field and
+the runtime layouts agree. Union values are normalised to the first object
+member's layout, so use the common fields of the union rather than fields that
+exist on only one variant.
+
+`keyof T` produces the union of `T`'s field names as string literals:
+
+```juno
+type UserKey = keyof User; // "id" | "name"
+```
 
 ## Arrays
 
@@ -154,5 +176,7 @@ arguments are substituted.
 - Arrays are invariant.
 - Unions are checked member-wise.
 - Classes and enums are nominal.
+- String literals are assignable to `string`; `string` is also accepted where a
+  string-literal union is expected, for compatibility with dynamic strings.
 - There is no implicit numeric conversion (`number` to `float` requires an
   explicit conversion function).

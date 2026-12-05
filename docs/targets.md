@@ -164,6 +164,9 @@ verifier's branch-target resolution (`is_branch`).
 | `CatchValue` | `0xC8` | none |
 | `SpawnClosure` | `0xC9` | none |
 | `ArgAt` | `0xCA` | none |
+| `I32Pow` | `0xCB` | none |
+| `I64Pow` | `0xCC` | none |
+| `F64Pow` | `0xCD` | none |
 
 ## Call arity
 

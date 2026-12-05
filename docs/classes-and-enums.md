@@ -30,13 +30,15 @@ const value = counter.value;
 Class rules:
 
 - Fields are mutable and may have defaults.
+- Fields marked `readonly` can be assigned in the constructor but not afterwards.
 - Constructors run after field defaults.
 - Methods receive `this` implicitly.
 - `new` returns the instance.
 - Classes are nominal: two classes with identical fields are not the same type.
-- Inheritance with `extends` merges base fields and methods. Calling `super`
-  explicitly is not implemented yet; a derived class should initialize its own
-  state.
+- Inheritance with `extends` merges base fields and methods.
+- A derived constructor may call `super(args)`. The base constructor body runs
+  against the same `this`.
+- `implements Interface` checks that the class fields satisfy the interface.
 - Generic classes are currently erased to `any` at runtime.
 
 Field access and method calls use the class's canonical field layout. A method
@@ -70,8 +72,17 @@ const payload = value.p0; // number
 ```
 
 A payload variant is represented as a struct with a synthetic `tag` field and
-`p0`, `p1`, ... payload fields. The compiler does not yet destructure a variant
-by pattern; match on `.tag` and read payload fields.
+`p0`, `p1`, ... payload fields. `match` can destructure a variant:
+
+```juno
+match (value) {
+  case Maybe.Some(item): return item;
+  case Maybe.None: return 0;
+}
+```
+
+Payload bindings must be simple names. Read `.tag` and `.p0` directly when a
+more complex condition is needed.
 
 ## Generics
 

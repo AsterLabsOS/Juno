@@ -1,6 +1,6 @@
 //! Project layout, manifest validation, and package writing.
 
-use crate::ast::{Block, CallArg, Expr, Function, Param, Program, Span, Stmt};
+use crate::ast::{Block, CallArg, Expr, Function, Import, Param, Pattern, Program, Span, Stmt};
 use crate::avm::manifest::{Manifest, parse as parse_manifest};
 use crate::avm::package;
 use crate::compilation::{self, CompiledModule};
@@ -84,15 +84,13 @@ fn visit_module(
     })?;
 
     let mut remove = Vec::new();
+    let mut user_namespaces = Vec::new();
     for (index, import) in program.imports.iter().enumerate() {
         if !is_relative_module(&import.module) {
             continue;
         }
-        if import.namespace.is_some() && import.names.is_empty() {
-            return Err(Error::new(
-                import.span,
-                "namespace imports of user modules are not supported; use named imports",
-            ));
+        if let Some(namespace) = &import.namespace {
+            user_namespaces.push((namespace.clone(), import.span));
         }
         let child_path = resolve_module(&canonical, &import.module);
         visit_module(&child_path, config, visited, parsed, merged)?;
@@ -133,20 +131,15 @@ fn visit_module(
             }
             if name.local != name.imported {
                 if let Some(function) = function {
-                    if function.type_params.is_empty()
-                        && function.params.iter().all(|param| {
-                            !param.rest && param.default.is_none() && param.pattern.name().is_some()
-                        })
-                    {
-                        program
-                            .functions
-                            .push(alias_wrapper(&name.local, function, name.span));
-                    } else {
+                    if function.params.iter().any(|param| param.rest) {
                         return Err(Error::new(
                             name.span,
-                            "cannot alias a generic, rest, default, or destructured function yet",
+                            "cannot alias a function with rest parameters yet",
                         ));
                     }
+                    program
+                        .functions
+                        .push(alias_wrapper(&name.local, function, name.span));
                 } else {
                     return Err(Error::new(
                         name.span,
@@ -159,6 +152,14 @@ fn visit_module(
     }
     for index in remove.into_iter().rev() {
         program.imports.remove(index);
+    }
+    for (namespace, span) in user_namespaces {
+        program.imports.push(Import {
+            module: "@user".to_string(),
+            names: Vec::new(),
+            namespace: Some(namespace),
+            span,
+        });
     }
 
     parsed.insert(canonical, program.clone());
@@ -186,14 +187,22 @@ fn resolve_module(importer: &Path, module: &str) -> PathBuf {
 }
 
 fn alias_wrapper(local: &str, imported: &Function, span: Span) -> Function {
-    let args = imported
-        .params
-        .iter()
-        .map(|param| {
-            let name = param.pattern.name().expect("simple parameter");
-            CallArg::Value(Expr::Var(name.to_string(), param.span))
-        })
-        .collect::<Vec<_>>();
+    let mut wrapper_params = Vec::new();
+    let mut args = Vec::new();
+    for (index, param) in imported.params.iter().enumerate() {
+        let (name, default) = match &param.pattern {
+            Pattern::Name(name, _) => (name.clone(), param.default.clone()),
+            _ => (format!("__arg{index}"), None),
+        };
+        wrapper_params.push(Param {
+            pattern: Pattern::Name(name.clone(), param.span),
+            ty: param.ty.clone(),
+            default,
+            rest: false,
+            span: param.span,
+        });
+        args.push(CallArg::Value(Expr::Var(name, param.span)));
+    }
     let call = Expr::Call {
         callee: Box::new(Expr::Var(imported.name.clone(), span)),
         args,
@@ -211,17 +220,7 @@ fn alias_wrapper(local: &str, imported: &Function, span: Span) -> Function {
     Function {
         name: local.to_string(),
         type_params: imported.type_params.clone(),
-        params: imported
-            .params
-            .iter()
-            .map(|param| Param {
-                pattern: param.pattern.clone(),
-                ty: param.ty.clone(),
-                default: None,
-                rest: false,
-                span: param.span,
-            })
-            .collect(),
+        params: wrapper_params,
         ret: imported.ret.clone(),
         body: Some(Block {
             statements: vec![Stmt::Return {

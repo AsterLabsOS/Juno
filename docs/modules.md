@@ -62,9 +62,10 @@ export function main(): number {
 - Declarations from every reachable user module are linked into one program.
 - Named imports are validated against the child module.
 - A function can be re-exported under a different name; the compiler generates a
-  thin wrapper. Generic, rest, defaulted, or destructured functions cannot be
-  aliased yet.
-- Namespace imports of user modules are not supported; use named imports.
+  thin wrapper. Generic, defaulted, and destructured functions are supported.
+  Rest parameters cannot be aliased yet.
+- Namespace imports of user modules work for function calls:
+  `import * as util from "./util.juno"; util.add(1, 2);`.
 - Cycles are rejected.
 
 ## Export
