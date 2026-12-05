@@ -1206,8 +1206,7 @@ fn monomorphizes_generic_functions_and_classes() {
             const number = identity(5);
             const doubled = apply(number, double);
             const summed = addSame(2, 3);
-            const box = new Box<number>(doubled + summed - 5);
-            return box.get();
+            return new Box<number>(doubled + summed - 5).get();
         }
     ";
     let compiled = compile(source);
@@ -1269,6 +1268,123 @@ fn compiles_aliases_of_rest_functions() {
     let bytes = std::fs::read(&output.package).expect("read package");
     Package::parse(&bytes).expect("package parses");
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn compiles_decorators_on_rest_and_fields() {
+    let source = "
+        function pass<T>(value: T): T { return value; }
+
+        @pass
+        function total(base: number, ...values: number[]): number {
+            let result = base;
+            for (const value of values) { result += value; }
+            return result;
+        }
+
+        function twice(value: number): number { return value * 2; }
+
+        class Counter {
+            @twice value: number = 3;
+        }
+
+        export function main(): number {
+            const counter = new Counter();
+            return total(1, 2, 3) + counter.value;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_super_with_rest_arguments() {
+    let source = "
+        class Base {
+            total: number = 0;
+            constructor(base: number, ...values: number[]) {
+                this.total = base;
+                for (const value of values) { this.total += value; }
+            }
+        }
+
+        class Derived extends Base {
+            constructor() { super(1, 2, 3); }
+        }
+
+        export function main(): number {
+            const value = new Derived();
+            return value.total;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn derives_not_equal_from_operator_equal() {
+    let source = "
+        class Vec {
+            x: number;
+            constructor(x: number) { this.x = x; }
+            operator ==(other: Vec): boolean { return this.x == other.x; }
+            operator <(other: Vec): boolean { return this.x < other.x; }
+        }
+
+        export function main(): number {
+            const a = new Vec(1);
+            const b = new Vec(2);
+            if (a != b && a < b && b >= a) { return 1; }
+            return 0;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn typed_this_function_types_accept_function_expressions() {
+    let source = "
+        type Counter = {
+            value: number,
+            add: (this: Counter, number) => number
+        };
+
+        export function main(): number {
+            const counter: Counter = {
+                value: 1,
+                add: function (this: Counter, by: number): number {
+                    this.value = this.value + by;
+                    return this.value;
+                }
+            };
+            return counter.add(2);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_index_operator_overloads() {
+    let source = "
+        class Grid {
+            values: number[];
+            constructor() { this.values = [1, 2, 3]; }
+            operator [](index: number): number { return this.values[index]; }
+            operator []=(index: number, value: number): void {
+                this.values[index] = value;
+            }
+        }
+
+        export function main(): number {
+            const grid = new Grid();
+            grid[1] = 5;
+            return grid[0] + grid[1];
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
 }
 
 fn unique() -> u64 {

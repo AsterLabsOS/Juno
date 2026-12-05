@@ -534,12 +534,6 @@ impl<'a> Parser<'a> {
                     methods.push(function);
                 }
             } else {
-                if !decorators.is_empty() {
-                    return Err(Error::new(
-                        member_span,
-                        "decorators on class fields are not supported",
-                    ));
-                }
                 let ty = if self.eat(&TokenKind::Colon) {
                     self.type_expr()?
                 } else {
@@ -557,6 +551,7 @@ impl<'a> Parser<'a> {
                     mutable: true,
                     readonly,
                     default,
+                    decorators,
                     span: member_span,
                 });
             }
@@ -576,6 +571,13 @@ impl<'a> Parser<'a> {
     }
 
     fn operator_symbol(&mut self) -> Result<String, Error> {
+        if self.eat(&TokenKind::LBracket) {
+            self.expect(&TokenKind::RBracket, "`]` after `[`")?;
+            if self.eat(&TokenKind::Assign) {
+                return Ok("index_set".to_string());
+            }
+            return Ok("index".to_string());
+        }
         let (symbol, token) = match self.peek().clone() {
             TokenKind::Plus => ("add", TokenKind::Plus),
             TokenKind::Minus => ("sub", TokenKind::Minus),
@@ -877,14 +879,26 @@ impl<'a> Parser<'a> {
             Ty::Array(Box::new(element))
         } else if self.eat(&TokenKind::LParen) {
             let mut inner = Vec::new();
+            let mut dynamic_this = false;
             if !matches!(self.peek(), TokenKind::RParen) {
-                loop {
-                    inner.push(self.type_expr()?);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
-                    }
-                    if matches!(self.peek(), TokenKind::RParen) {
-                        break;
+                if matches!(self.peek(), TokenKind::This)
+                    && matches!(self.peek_at(1), TokenKind::Colon)
+                {
+                    self.advance();
+                    self.advance();
+                    let _this_ty = self.type_expr()?;
+                    dynamic_this = true;
+                    self.eat(&TokenKind::Comma);
+                }
+                if !matches!(self.peek(), TokenKind::RParen) {
+                    loop {
+                        inner.push(self.type_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                        if matches!(self.peek(), TokenKind::RParen) {
+                            break;
+                        }
                     }
                 }
             }
@@ -894,7 +908,7 @@ impl<'a> Parser<'a> {
                 Ty::Function {
                     params: inner,
                     ret: Box::new(ret),
-                    dynamic_this: false,
+                    dynamic_this,
                 }
             } else if inner.len() == 1 {
                 inner.pop().expect("one type")
@@ -1738,9 +1752,6 @@ impl<'a> Parser<'a> {
                 span,
             });
         }
-        if self.eat(&TokenKind::New) {
-            return self.new_expression();
-        }
         if self.is_async_arrow() || self.is_arrow() {
             return self.arrow_function();
         }
@@ -2025,6 +2036,10 @@ impl<'a> Parser<'a> {
             TokenKind::This => {
                 self.advance();
                 Ok(Expr::Var("this".to_string(), span))
+            }
+            TokenKind::New => {
+                self.advance();
+                self.new_expression()
             }
             TokenKind::Ident(name) => {
                 self.advance();

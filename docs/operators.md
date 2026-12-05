@@ -148,7 +148,27 @@ class Vec {
   `operator` method when the left operand is a class value.
 - `operator !`, `operator ~`, and zero-parameter `operator -` define unary
   operators.
+- `!=` uses `operator !=` when declared, otherwise it negates `operator ==`.
+- `>`, `>=`, and `<=` fall back to `operator <` when the corresponding operator
+  method is absent.
 - The method receives the right operand as its only parameter.
+
+Index access and assignment can be overloaded:
+
+```juno
+class Grid {
+  values: number[];
+  constructor() { this.values = [1, 2, 3]; }
+  operator [](index: number): number { return this.values[index]; }
+  operator []=(index: number, value: number): void {
+    this.values[index] = value;
+  }
+}
+```
+
+`operator []` receives the index; `operator []=` receives the index and the new
+value. Compound assignment reads through `operator []` and writes through
+`operator []=`.
 - Index and assignment operators are not overloaded.
 
 ## Precedence

@@ -123,24 +123,29 @@ class Vec {
   operator +(other: Vec): Vec { return new Vec(this.x + other.x); }
   operator ==(other: Vec): boolean { return this.x == other.x; }
   operator -(): Vec { return new Vec(0 - this.x); }
+  operator [](index: number): number { return this.x + index; }
+  operator []=(index: number, value: number): void { this.x = value - index; }
 }
 ```
 
 Binary operators dispatch to the class's `operator` method when the left operand
-is that class. A zero-parameter `operator -` is unary negation. Index and
-assignment operators are not overloaded.
+is that class. A zero-parameter `operator -` is unary negation. `!=` falls back
+to `operator ==`; `>`, `>=`, and `<=` fall back to `operator <`. Index access and
+assignment overload `operator []` and `operator []=`.
 
 ## Decorators
 
 ```juno
 function mixin<T>(value: T): T { return value; }
+function twice(value: number): number { return value * 2; }
 
 @mixin
 class Node {
-  id: number = 0;
+  @twice id: number = 0;
 }
 ```
 
-Function, method, constructor, and class decorators are supported. A class
-decorator receives each new instance; a function decorator wraps the function
-value. See [Functions](functions.md#decorators).
+Function, method, constructor, class, and field decorators are supported. A class
+decorator receives each new instance; a field decorator transforms the initialized
+field value; a function decorator wraps the function value. See
+[Functions](functions.md#decorators).

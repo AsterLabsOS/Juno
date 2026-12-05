@@ -5,11 +5,10 @@ items are listed explicitly so nothing is implied that the compiler does not do.
 
 ## Still deferred
 
-- Decorators on functions with rest parameters. Move the rest array explicitly
-  or use a wrapper without a rest parameter.
-- Decorators on class fields are rejected; decorate methods, constructors, or
-  the class itself.
 - A generic function cannot be exported directly. Export a concrete wrapper.
+- `with (object) { ... }` does not extend into closures created inside the block.
+- A generic class cannot inherit from another generic class specialization.
+  Specialize the base class first or use composition.
 - Async cancellation and structured-concurrency policy are defined by the VM;
   the compiler emits spawn/await operations.
 
@@ -21,22 +20,31 @@ items are listed explicitly so nothing is implied that the compiler does not do.
 - Generic classes are monomorphised for `new Box<T>(...)` and `Box<T>`
   annotations. A generic class name used without type arguments is not a value.
 - Function and method decorators wrap the closure built from the body per call.
-  Class decorators receive the instance once per construction. This is simpler
-  than TypeScript class-definition decorators and avoids module-level state.
+  Class decorators receive the instance once per construction.
+- Rest-parameter decorators forward the fixed arguments plus the rest array as a
+  single final array argument, because the target has no dynamic-arity caller.
+- Class-field decorators transform the field value after defaults run:
+  `@dec value: T = initial` compiles to `this.value = dec(this.value)` in the
+  constructor. Decorate a field with a default when the decorator expects an
+  initialized value.
+- A constructor decorator wraps the constructor; its return value is ignored.
 - Non-arrow function expressions use dynamic `this`. Add a typed `this`
   parameter (`function (this: T, ...)`) to make field access statically typed.
+  Function types can spell the convention as `(this: T, params) => R`.
   Arrow functions keep lexical `this`.
 - Operators can be overloaded on classes with `operator +`, `operator ==`,
-  `operator -` (unary and binary), `operator !`, `operator ~`, and the other
-  binary operators. Index and assignment operators are not overloadable.
+  `operator -` (unary and binary), `operator !`, `operator ~`, `operator []` /
+  `operator []=`, and the other binary operators. `!=` falls back to
+  `operator ==`, and `>`, `>=`, `<=` fall back to `operator <`, when the exact
+  operator is absent.
 - `namespace` declarations merge their declarations into the program. Access is
   supported for `Namespace.function(...)` calls; namespace-scoped types and
   classes share the program's name space.
 - `with (object) { ... }` resolves unqualified names to object fields when no
-  lexical binding exists. It does not extend into closures created inside the
-  block.
+  lexical binding exists.
 - `finally` runs on return, break, and continue from the protected region. A
   finally block that returns overrides the original transfer, as in JavaScript.
+- `super(...)` accepts defaults and rest parameters in the base constructor.
 - Conditional types evaluate concrete `extends` checks.
 - Mapped types expand string-literal key unions, typically produced by `keyof`.
 - Template-literal types without interpolation are string-literal types; a

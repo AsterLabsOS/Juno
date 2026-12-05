@@ -299,6 +299,7 @@ pub struct ClassField {
     pub mutable: bool,
     pub readonly: bool,
     pub default: Option<Expr>,
+    pub decorators: Vec<Decorator>,
     pub span: Span,
 }
 

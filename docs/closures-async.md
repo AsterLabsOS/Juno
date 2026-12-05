@@ -46,8 +46,18 @@ const counter = {
 const result = counter.add(2);
 ```
 
-The optional `this: T` parameter gives `this` a static type. Calling
-`function (this: T, ...)` through a plain variable passes `undefined` as `this`.
+The optional `this: T` parameter gives `this` a static type. Function types spell
+the same convention as `(this: T, params) => R`:
+
+```juno
+type Counter = {
+  value: number,
+  add: (this: Counter, number) => number
+};
+```
+
+Calling `function (this: T, ...)` through a plain variable passes `undefined` as
+`this`.
 
 ## Captures
 

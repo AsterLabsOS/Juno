@@ -152,7 +152,22 @@ const counter = {
 };
 ```
 
-Decorators on functions with rest parameters are rejected.
+A decorator on a rest-parameter function receives the fixed arguments followed by
+the rest array as one final argument. The target has no dynamic-arity caller, so
+the compiled wrapper passes the collected array rather than spreading it.
+
+Class fields can be decorated. The decorator transforms the field value after
+defaults run:
+
+```juno
+function twice(value: number): number { return value * 2; }
+
+class Counter {
+  @twice value: number = 3;
+}
+```
+
+This compiles to a constructor assignment `this.value = twice(this.value)`.
 
 ## Function values
 

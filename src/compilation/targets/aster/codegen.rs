@@ -1739,16 +1739,38 @@ struct Var {
 
 enum PreparedTarget {
     Var(Var),
-    Member { object: u8, index: u16, ty: Ty },
-    Array { object: u8, index: u8, ty: Ty },
-    Map { object: u8, key: u8, ty: Ty },
+    Member {
+        object: u8,
+        index: u16,
+        ty: Ty,
+    },
+    Array {
+        object: u8,
+        index: u8,
+        ty: Ty,
+    },
+    Map {
+        object: u8,
+        key: u8,
+        ty: Ty,
+    },
+    ClassIndex {
+        object: u8,
+        index: u8,
+        ty: Ty,
+        getter: Option<MethodInfo>,
+        setter: Option<MethodInfo>,
+    },
 }
 
 impl PreparedTarget {
     fn ty(&self) -> &Ty {
         match self {
             Self::Var(var) => &var.ty,
-            Self::Member { ty, .. } | Self::Array { ty, .. } | Self::Map { ty, .. } => ty,
+            Self::Member { ty, .. }
+            | Self::Array { ty, .. }
+            | Self::Map { ty, .. }
+            | Self::ClassIndex { ty, .. } => ty,
         }
     }
 }
@@ -2217,9 +2239,10 @@ impl<'a> FnCompiler<'a> {
     ) -> Result<(), Error> {
         let (object_reg, object_ty) = self.expression(object)?;
         let object_ty = self.resolve(&object_ty)?;
-        if let Ty::Applied { name, .. } = &object_ty
+        if let Ty::Applied { name, args } = &object_ty
             && name == "Map"
         {
+            let key_ty = args.first().cloned().unwrap_or(Ty::Any);
             self.scopes.push(BTreeMap::new());
             let local_mark = self.next_local;
             let map_local = self.alloc_local()?;
@@ -2239,7 +2262,7 @@ impl<'a> FnCompiler<'a> {
             let key = self.alloc_temp()?;
             self.asm.map_key_at(key, map_local, index_local);
             self.scopes.push(BTreeMap::new());
-            self.bind_pattern(pattern, &Ty::String, key, mutable)?;
+            self.bind_pattern(pattern, &key_ty, key, mutable)?;
             let label_mark = self.register_label(end.clone(), Some(update.clone()));
             self.breaks.push(end.clone());
             self.continues.push(update.clone());
@@ -3163,6 +3186,30 @@ impl<'a> FnCompiler<'a> {
                 self.expect_type(index_ty, &Ty::Int, span, "string index")?;
                 self.asm.reg3(Op::StringByteAt, dest, object_reg, index_reg);
                 Ok((dest, Ty::Int))
+            }
+            Ty::Class(class_name) => {
+                self.ensure_class(class_name)?;
+                let method = self
+                    .operator_named(class_name, "__operator_index")
+                    .ok_or_else(|| {
+                        Error::new(
+                            span,
+                            format!("class '{}' does not overload `[]`", class_name),
+                        )
+                    })?;
+                if method.params.len() != 1 {
+                    return Err(Error::new(
+                        span,
+                        "an index operator must take one parameter",
+                    ));
+                }
+                self.check_assign(index_ty, &method.params[0], span, "index")?;
+                let index_reg = self.coerce(index_reg, index_ty, &method.params[0])?;
+                self.asm.reg(Op::Mov, 0, object_reg);
+                self.asm.reg(Op::Mov, 1, index_reg);
+                self.asm.call(method.index, 2);
+                self.asm.reg(Op::Mov, dest, 0);
+                Ok((dest, method.ret))
             }
             other => Err(Error::new(span, format!("cannot index {}", other.name()))),
         }
@@ -4489,6 +4536,40 @@ impl<'a> FnCompiler<'a> {
                         key: index_reg,
                         ty: args.get(1).cloned().unwrap_or(Ty::Any),
                     }),
+                    Ty::Class(class_name) => {
+                        self.ensure_class(class_name)?;
+                        let getter = self.operator_named(class_name, "__operator_index");
+                        let setter = self.operator_named(class_name, "__operator_index_set");
+                        if getter.is_none() && setter.is_none() {
+                            return Err(Error::new(
+                                *span,
+                                format!("class '{}' does not overload `[]`", class_name),
+                            ));
+                        }
+                        let index_ty_expected = getter
+                            .as_ref()
+                            .or(setter.as_ref())
+                            .and_then(|method| method.params.first().cloned())
+                            .unwrap_or(Ty::Any);
+                        self.check_assign(&index_ty, &index_ty_expected, *span, "index")?;
+                        let index_reg = self.coerce(index_reg, &index_ty, &index_ty_expected)?;
+                        let ty = getter
+                            .as_ref()
+                            .map(|method| method.ret.clone())
+                            .or_else(|| {
+                                setter
+                                    .as_ref()
+                                    .and_then(|method| method.params.get(1).cloned())
+                            })
+                            .unwrap_or(Ty::Any);
+                        Ok(PreparedTarget::ClassIndex {
+                            object: object_reg,
+                            index: index_reg,
+                            ty,
+                            getter,
+                            setter,
+                        })
+                    }
                     other => Err(Error::new(*span, format!("cannot index {}", other.name()))),
                 }
             }
@@ -4514,6 +4595,23 @@ impl<'a> FnCompiler<'a> {
                 self.asm.map_get(dest, *object, *key);
                 Ok((dest, ty.clone()))
             }
+            PreparedTarget::ClassIndex {
+                object,
+                index,
+                ty,
+                getter,
+                ..
+            } => {
+                let getter = getter.clone().ok_or_else(|| {
+                    Error::plain("this index target is not readable; define `operator []`")
+                })?;
+                let dest = self.alloc_temp()?;
+                self.asm.reg(Op::Mov, 0, *object);
+                self.asm.reg(Op::Mov, 1, *index);
+                self.asm.call(getter.index, 2);
+                self.asm.reg(Op::Mov, dest, 0);
+                Ok((dest, ty.clone()))
+            }
         }
     }
 
@@ -4530,6 +4628,26 @@ impl<'a> FnCompiler<'a> {
             }
             PreparedTarget::Map { object, key, .. } => {
                 self.asm.map_set(*object, *key, value);
+                Ok(())
+            }
+            PreparedTarget::ClassIndex {
+                object,
+                index,
+                setter,
+                ..
+            } => {
+                let setter = setter.clone().ok_or_else(|| {
+                    Error::plain("this index target is not writable; define `operator []=`")
+                })?;
+                if setter.params.len() != 2 {
+                    return Err(Error::plain(
+                        "an index assignment operator must take an index and a value",
+                    ));
+                }
+                self.asm.reg(Op::Mov, 0, *object);
+                self.asm.reg(Op::Mov, 1, *index);
+                self.asm.reg(Op::Mov, 2, value);
+                self.asm.call(setter.index, 3);
                 Ok(())
             }
         }
@@ -4590,7 +4708,29 @@ impl<'a> FnCompiler<'a> {
     ) -> Result<Ty, Error> {
         if let Ty::Class(class_name) = left {
             self.ensure_class(class_name)?;
-            if let Some(method) = self.operator_method(class_name, op) {
+            let (method, swap, negate) = match self.operator_method(class_name, op) {
+                Some(method) => (Some(method), false, false),
+                None => match op {
+                    BinaryOp::Ne => (
+                        self.operator_named(class_name, "__operator_eq"),
+                        false,
+                        true,
+                    ),
+                    BinaryOp::Gt => (
+                        self.operator_named(class_name, "__operator_lt"),
+                        true,
+                        false,
+                    ),
+                    BinaryOp::Ge => (
+                        self.operator_named(class_name, "__operator_lt"),
+                        false,
+                        true,
+                    ),
+                    BinaryOp::Le => (self.operator_named(class_name, "__operator_lt"), true, true),
+                    _ => (None, false, false),
+                },
+            };
+            if let Some(method) = method {
                 if method.params.len() != 1 {
                     return Err(Error::new(
                         span,
@@ -4600,10 +4740,15 @@ impl<'a> FnCompiler<'a> {
                         ),
                     ));
                 }
-                self.asm.reg(Op::Mov, 0, a);
-                self.asm.reg(Op::Mov, 1, b);
+                let (first, second) = if swap { (b, a) } else { (a, b) };
+                self.asm.reg(Op::Mov, 0, first);
+                self.asm.reg(Op::Mov, 1, second);
                 self.asm.call(method.index, 2);
                 self.asm.reg(Op::Mov, dest, 0);
+                if negate {
+                    self.bool_not(dest, dest)?;
+                    return Ok(Ty::Bool);
+                }
                 return Ok(method.ret);
             }
         }
@@ -5009,10 +5154,41 @@ impl<'a> FnCompiler<'a> {
         self.scopes.push(BTreeMap::new());
         for (index, param) in constructor.params.iter().enumerate() {
             if param.rest {
-                return Err(Error::new(
-                    param.span,
-                    "rest parameters in a base constructor are not supported",
-                ));
+                let declared = self.resolve(&param.ty)?;
+                let (array_ty, element_ty) = match declared {
+                    Ty::Array(element) => (Ty::Array(element.clone()), *element),
+                    other => (Ty::Array(Box::new(other.clone())), other),
+                };
+                let base = self.temps;
+                let array = self.alloc_temp()?;
+                let length = self.alloc_temp()?;
+                let rest_args = &args[index.min(args.len())..];
+                self.asm.const_i32(length, rest_args.len() as i32);
+                let item_mark = self.temps;
+                self.asm.array_new(array, length, 0);
+                for (offset, arg) in rest_args.iter().enumerate() {
+                    let CallArg::Value(argument) = arg else {
+                        return Err(Error::new(
+                            value_span(arg),
+                            "spread arguments are not supported in `super(...)`",
+                        ));
+                    };
+                    let (reg, actual) = self.expression(argument)?;
+                    self.check_assign(
+                        &actual,
+                        &element_ty,
+                        argument.span(),
+                        "super rest argument",
+                    )?;
+                    let reg = self.coerce(reg, &actual, &element_ty)?;
+                    let index_reg = self.alloc_temp()?;
+                    self.asm.const_i32(index_reg, offset as i32);
+                    self.asm.array_set(array, index_reg, reg);
+                    self.temps = item_mark;
+                }
+                self.temps = base + 1;
+                self.bind_pattern(&param.pattern, &array_ty, array, false)?;
+                break;
             }
             let ty = self.resolve(&param.ty)?;
             let value = if let Some(CallArg::Value(argument)) = args.get(index) {
@@ -5696,6 +5872,26 @@ impl<'a> FnCompiler<'a> {
                     _ => None,
                 }
             }
+            Expr::New {
+                callee, type_args, ..
+            } => {
+                let Expr::Var(name, _) = callee.as_ref() else {
+                    return None;
+                };
+                let class = self.ctx.class_decls.get(name)?;
+                if class.type_params.is_empty() {
+                    return Some(Ty::Class(name.clone()));
+                }
+                if type_args.is_empty() {
+                    return None;
+                }
+                let args = type_args
+                    .iter()
+                    .map(|ty| self.resolve(ty))
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                self.types.specialize_class(name, &args).ok()
+            }
             Expr::Closure {
                 params,
                 ret,
@@ -6189,32 +6385,64 @@ fn decorate_function(function: &mut Function, returns_value: bool) -> Result<(),
         .body
         .clone()
         .ok_or_else(|| Error::new(function.span, "decorated function needs a body"))?;
+    let mut body = body;
+    let mut implementation_params = Vec::new();
     let mut wrapper_params = Vec::new();
     let mut forward = Vec::new();
+    let mut prologue = Vec::new();
     for (index, param) in function.params.iter().enumerate() {
-        if param.rest {
-            return Err(Error::new(
-                param.span,
-                "decorators on functions with rest parameters are not supported",
-            ));
-        }
         let name = param
             .pattern
             .name()
             .map(|name| name.to_string())
             .unwrap_or_else(|| format!("__decorated_arg{index}"));
-        wrapper_params.push(Param {
-            pattern: Pattern::Name(name.clone(), param.span),
-            ty: param.ty.clone(),
-            default: param.default.clone(),
-            rest: false,
-            span: param.span,
-        });
-        forward.push(CallArg::Value(Expr::Var(name, param.span)));
+        if param.rest {
+            let rest_ty = match &param.ty {
+                Ty::Array(_) => param.ty.clone(),
+                other => Ty::Array(Box::new(other.clone())),
+            };
+            let rest_name = format!("__decorated_rest{index}");
+            implementation_params.push(Param {
+                pattern: Pattern::Name(rest_name.clone(), param.span),
+                ty: rest_ty.clone(),
+                default: None,
+                rest: false,
+                span: param.span,
+            });
+            wrapper_params.push(Param {
+                pattern: Pattern::Name(name.clone(), param.span),
+                ty: rest_ty.clone(),
+                default: None,
+                rest: true,
+                span: param.span,
+            });
+            forward.push(CallArg::Value(Expr::Var(name, param.span)));
+            prologue.push(Stmt::Let {
+                pattern: param.pattern.clone(),
+                mutable: false,
+                ty: Some(rest_ty),
+                value: Expr::Var(rest_name, param.span),
+                span: param.span,
+            });
+        } else {
+            implementation_params.push(param.clone());
+            wrapper_params.push(Param {
+                pattern: Pattern::Name(name.clone(), param.span),
+                ty: param.ty.clone(),
+                default: param.default.clone(),
+                rest: false,
+                span: param.span,
+            });
+            forward.push(CallArg::Value(Expr::Var(name, param.span)));
+        }
+    }
+    if !prologue.is_empty() {
+        prologue.append(&mut body.statements);
+        body.statements = prologue;
     }
     let implementation = Expr::Closure {
         id: fresh_decorator_id(),
-        params: function.params.clone(),
+        params: implementation_params,
         ret: function.ret.clone(),
         body,
         is_async: function.is_async,
@@ -6249,6 +6477,65 @@ fn decorate_function(function: &mut Function, returns_value: bool) -> Result<(),
         span: function.span,
     });
     function.decorators.clear();
+    Ok(())
+}
+
+fn decorate_class_fields(class: &mut ClassDecl) -> Result<(), Error> {
+    if class.fields.iter().all(|field| field.decorators.is_empty()) {
+        return Ok(());
+    }
+    let mut statements = Vec::new();
+    for field in &class.fields {
+        if field.decorators.is_empty() {
+            continue;
+        }
+        let read = Expr::Member {
+            object: Box::new(Expr::Var("this".to_string(), field.span)),
+            name: field.name.clone(),
+            span: field.span,
+        };
+        let mut value = read.clone();
+        for decorator in field.decorators.iter().rev() {
+            value = apply_decorator(decorator, value);
+        }
+        statements.push(Stmt::Assign {
+            target: read,
+            value,
+            span: field.span,
+        });
+    }
+    if class.constructor.is_none() {
+        class.constructor = Some(Function {
+            name: "constructor".to_string(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret: Ty::Unit,
+            body: Some(Block {
+                statements: Vec::new(),
+                span: class.span,
+            }),
+            exported: false,
+            external: false,
+            is_async: false,
+            decorators: Vec::new(),
+            span: class.span,
+        });
+    }
+    let constructor = class.constructor.as_mut().expect("constructor exists");
+    let body = constructor
+        .body
+        .as_mut()
+        .ok_or_else(|| Error::new(class.span, "decorated class field needs a constructor body"))?;
+    let insert_at = if matches!(
+        body.statements.first(),
+        Some(Stmt::Expr(Expr::Call { callee, .. }))
+            if matches!(callee.as_ref(), Expr::Var(name, _) if name == "super")
+    ) {
+        1
+    } else {
+        0
+    };
+    body.statements.splice(insert_at..insert_at, statements);
     Ok(())
 }
 
@@ -6308,6 +6595,7 @@ fn apply_decorators(program: &mut Program) -> Result<(), Error> {
         decorate_function(function, true)?;
     }
     for class in &mut program.classes {
+        decorate_class_fields(class)?;
         decorate_class(class)?;
         if let Some(constructor) = &mut class.constructor {
             decorate_function(constructor, false)?;
