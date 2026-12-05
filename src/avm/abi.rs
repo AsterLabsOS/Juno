@@ -82,6 +82,7 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.log", "write") => (Some(PERMISSION_LOG_WRITE), 1, HostResult::Unit),
         ("aster.ui", "width") => (Some(PERMISSION_UI_WINDOW), 0, HostResult::I32),
         ("aster.ui", "height") => (Some(PERMISSION_UI_WINDOW), 0, HostResult::I32),
+        ("aster.ui", "window") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.ui", "clear") => (Some(PERMISSION_UI_WINDOW), 1, HostResult::Unit),
         ("aster.ui", "fill_rect") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.ui", "fill_round_rect") => (Some(PERMISSION_UI_WINDOW), 6, HostResult::Unit),
