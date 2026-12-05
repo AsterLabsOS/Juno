@@ -58,9 +58,13 @@ struct ClosureInfo {
     ret: Ty,
     body: Block,
     is_async: bool,
+    dynamic_this: bool,
+    this_ty: Option<Ty>,
     captures: Vec<String>,
     capture_types: BTreeMap<String, Ty>,
+    env: BTreeMap<String, Ty>,
     compiled: bool,
+    registered: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +78,9 @@ struct MethodInfo {
 
 #[derive(Clone, Debug)]
 struct ClassInfo {
+    name: String,
+    decl: ClassDecl,
+    env: BTreeMap<String, Ty>,
     fields: Vec<Field>,
     defaults: BTreeMap<String, Expr>,
     readonly: BTreeSet<String>,
@@ -126,6 +133,7 @@ enum CallTarget {
         params: Vec<Ty>,
         ret: Ty,
         is_async: bool,
+        dynamic_this: bool,
     },
     MapMethod {
         object: Expr,
@@ -137,9 +145,27 @@ enum CallTarget {
         variant: String,
         args: Vec<CallArg>,
     },
+    Dynamic {
+        callee: Expr,
+    },
 }
 
 pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
+    let mut program = program.clone();
+    apply_decorators(&mut program)?;
+    let mut next_closure = 1_000_000_000usize;
+    for function in &mut program.functions {
+        renumber_closures(function, &mut next_closure);
+    }
+    for class in &mut program.classes {
+        if let Some(constructor) = &mut class.constructor {
+            renumber_closures(constructor, &mut next_closure);
+        }
+        for method in &mut class.methods {
+            renumber_closures(method, &mut next_closure);
+        }
+    }
+    let program = &program;
     let types = TypeTable::new(program)?;
     for alias in &program.types {
         if alias.params.is_empty() {
@@ -159,6 +185,9 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                 function.span,
                 "extern functions are only allowed in SDK files",
             ));
+        }
+        if !function.type_params.is_empty() {
+            continue;
         }
         if functions.contains_key(&function.name) {
             return Err(Error::new(
@@ -225,10 +254,30 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
         structs: BTreeMap::new(),
         closures: BTreeMap::new(),
         classes: BTreeMap::new(),
+        class_decls: program
+            .classes
+            .iter()
+            .map(|class| (class.name.clone(), class.clone()))
+            .collect(),
+        pending_classes: Vec::new(),
+        compiled_classes: BTreeSet::new(),
+        planned_classes: BTreeSet::new(),
         enums: BTreeMap::new(),
         thunks: Vec::new(),
         import_thunks: BTreeMap::new(),
         namespaces: program.namespaces.iter().cloned().collect(),
+        functions,
+        generic_functions: program
+            .functions
+            .iter()
+            .filter(|function| !function.type_params.is_empty())
+            .map(|function| (function.name.clone(), function.clone()))
+            .collect(),
+        pending_specializations: Vec::new(),
+        specialization_envs: BTreeMap::new(),
+        specialization_decls: BTreeMap::new(),
+        compiled_specializations: BTreeSet::new(),
+        next_closure_id: 2_000_000_000,
     };
 
     register_enums(&mut ctx, program, &types)?;
@@ -242,12 +291,14 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                 &function.params,
                 body,
                 false,
+                &generic_env(&function.type_params),
                 &mut ctx.closures,
                 &mut boxed,
             )?;
         }
     }
     for class in &program.classes {
+        ctx.planned_classes.insert(class.name.clone());
         if let Some(constructor) = &class.constructor
             && let Some(body) = &constructor.body
         {
@@ -255,7 +306,8 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                 &format!("class:{}:new", class.name),
                 &constructor.params,
                 body,
-                false,
+                true,
+                &generic_env(&class.type_params),
                 &mut ctx.closures,
                 &mut boxed,
             )?;
@@ -267,6 +319,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                     &method.params,
                     body,
                     true,
+                    &generic_env(&class.type_params),
                     &mut ctx.closures,
                     &mut boxed,
                 )?;
@@ -274,32 +327,15 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
         }
     }
 
-    // Register closure function signatures after capture planning.
-    let closure_ids: Vec<usize> = ctx.closures.keys().copied().collect();
-    for id in closure_ids {
-        let info = ctx.closures.get(&id).expect("closure").clone();
-        let env = BTreeMap::new();
-        let params = resolve_params(&types, &info.params, &env)?;
-        let ret = if info.ret == Ty::Any {
-            Ty::Any
-        } else {
-            types.resolve(&info.ret)?
-        };
-        let mut signature_params = vec![Ty::Array(Box::new(Ty::Any))];
-        signature_params.extend(params);
-        let signature = ctx
-            .builder
-            .type_function(&avm_types(&signature_params), avm_result(&ret));
-        let index = ctx.builder.function(signature, REGISTER_COUNT);
-        if let Some(info) = ctx.closures.get_mut(&id) {
-            info.function_index = index;
-        }
-    }
+    register_closure_signatures(&mut ctx, &types)?;
 
     ctx.register_imports(program, sdk, &types)?;
 
     for function in &program.functions {
-        let info = functions[&function.name].clone();
+        if !function.type_params.is_empty() {
+            continue;
+        }
+        let info = ctx.functions[&function.name].clone();
         let body = function
             .body
             .as_ref()
@@ -311,7 +347,6 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
         let (code, index) = {
             let mut compiler = FnCompiler::new(
                 &mut ctx,
-                &functions,
                 sdk,
                 &types,
                 info.ret.clone(),
@@ -328,9 +363,18 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
         ctx.builder.code(index, code);
     }
 
-    compile_classes(&mut ctx, program, &functions, sdk, &types, &boxed)?;
-    compile_closures(&mut ctx, &functions, sdk, &types, &boxed)?;
+    compile_classes(&mut ctx, program, sdk, &types, &mut boxed)?;
+    compile_closures(&mut ctx, sdk, &types, &boxed)?;
     compile_thunks(&mut ctx, &types)?;
+    loop {
+        compile_specializations(&mut ctx, sdk, &types, &mut boxed)?;
+        compile_classes(&mut ctx, program, sdk, &types, &mut boxed)?;
+        compile_closures(&mut ctx, sdk, &types, &boxed)?;
+        compile_thunks(&mut ctx, &types)?;
+        if ctx.pending_specializations.is_empty() && ctx.pending_classes.is_empty() {
+            break;
+        }
+    }
 
     let data = std::mem::take(&mut ctx.data).finish();
     let initial_pages = data.len().div_ceil(PAGE_SIZE).max(1) as u32;
@@ -341,8 +385,14 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
     let mut exports = Vec::new();
     for function in &program.functions {
         if function.exported {
+            if !function.type_params.is_empty() {
+                return Err(Error::new(
+                    function.span,
+                    "a generic function cannot be exported directly; export a concrete wrapper",
+                ));
+            }
             ctx.builder
-                .export(&function.name, functions[&function.name].index);
+                .export(&function.name, ctx.functions[&function.name].index);
             exports.push(function.name.clone());
         }
     }
@@ -455,7 +505,16 @@ fn register_classes(
                 index += 1;
                 continue;
             }
-            build_class(ctx, class, types)?;
+            if class.type_params.is_empty() {
+                build_class(
+                    ctx,
+                    class,
+                    types,
+                    &class.name,
+                    &generic_env(&class.type_params),
+                    true,
+                )?;
+            }
             built.insert(class.name.clone());
             pending.remove(index);
             progress = true;
@@ -467,8 +526,14 @@ fn register_classes(
     Ok(())
 }
 
-fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) -> Result<(), Error> {
-    let env = generic_env(&class.type_params);
+fn build_class(
+    ctx: &mut ModuleContext,
+    class: &ClassDecl,
+    types: &TypeTable,
+    runtime_name: &str,
+    env: &BTreeMap<String, Ty>,
+    compile_later: bool,
+) -> Result<(), Error> {
     let fields = types
         .class_fields(&class.name)
         .ok_or_else(|| Error::new(class.span, format!("unknown class '{}'", class.name)))?
@@ -476,7 +541,7 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
         .map(|field| {
             Ok(Field {
                 name: field.name.clone(),
-                ty: types.resolve_with(&field.ty, &env)?,
+                ty: types.resolve_with(&field.ty, env)?,
                 optional: false,
                 readonly: field.readonly,
                 span: field.span,
@@ -486,7 +551,7 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
 
     let (new_params, new_required, new_rest) = if let Some(constructor) = &class.constructor {
         (
-            resolve_params(types, &constructor.params, &env)?,
+            resolve_params(types, &constructor.params, env)?,
             required_params(&constructor.params),
             constructor
                 .params
@@ -521,7 +586,7 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
         }
     }
     for interface in &class.implements {
-        let interface_ty = types.resolve_with(interface, &env)?;
+        let interface_ty = types.resolve_with(interface, env)?;
         types
             .assignable(&Ty::Object(fields.clone()), &interface_ty)
             .map_err(|reason| {
@@ -536,8 +601,8 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
             })?;
     }
     for method in &class.methods {
-        let params = resolve_params(types, &method.params, &env)?;
-        let ret = types.resolve_with(&method.ret, &env)?;
+        let params = resolve_params(types, &method.params, env)?;
+        let ret = types.resolve_with(&method.ret, env)?;
         let mut signature_params = vec![Ty::Class(class.name.clone())];
         signature_params.extend(params.clone());
         let signature = ctx
@@ -561,8 +626,11 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
     }
 
     ctx.classes.insert(
-        class.name.clone(),
+        runtime_name.to_string(),
         ClassInfo {
+            name: runtime_name.to_string(),
+            decl: class.clone(),
+            env: env.clone(),
             fields,
             defaults,
             readonly,
@@ -575,66 +643,136 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
             methods,
         },
     );
+    if compile_later {
+        ctx.pending_classes.push(runtime_name.to_string());
+    }
+    Ok(())
+}
+
+fn register_closure_signatures(ctx: &mut ModuleContext, types: &TypeTable) -> Result<(), Error> {
+    let ids: Vec<usize> = ctx
+        .closures
+        .iter()
+        .filter(|(_, info)| !info.registered)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in ids {
+        let info = ctx.closures[&id].clone();
+        let params = resolve_params(types, &info.params, &info.env)?;
+        let ret = if info.ret == Ty::Any {
+            Ty::Any
+        } else {
+            types.resolve_with(&info.ret, &info.env)?
+        };
+        let mut signature_params = vec![Ty::Array(Box::new(Ty::Any))];
+        if info.dynamic_this {
+            signature_params.push(Ty::Any);
+        }
+        signature_params.extend(params);
+        let signature = ctx
+            .builder
+            .type_function(&avm_types(&signature_params), avm_result(&ret));
+        let index = ctx.builder.function(signature, REGISTER_COUNT);
+        if let Some(info) = ctx.closures.get_mut(&id) {
+            info.function_index = index;
+            info.registered = true;
+        }
+    }
     Ok(())
 }
 
 fn compile_classes(
     ctx: &mut ModuleContext,
-    program: &Program,
-    functions: &BTreeMap<String, FunctionInfo>,
+    _program: &Program,
     sdk: &Sdk,
     types: &TypeTable,
-    boxed: &BTreeMap<String, BTreeSet<String>>,
+    boxed: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), Error> {
-    for class in &program.classes {
-        let info = ctx.classes[&class.name].clone();
-        let key = format!("class:{}:new", class.name);
+    while let Some(runtime_name) = ctx.pending_classes.pop() {
+        if ctx.compiled_classes.contains(&runtime_name) {
+            continue;
+        }
+        let Some(info) = ctx.classes.get(&runtime_name).cloned() else {
+            continue;
+        };
+        let class = info.decl.clone();
+        if !ctx.planned_classes.contains(&runtime_name) {
+            if let Some(constructor) = &class.constructor
+                && let Some(body) = &constructor.body
+            {
+                plan_closures(
+                    &format!("class:{runtime_name}:new"),
+                    &constructor.params,
+                    body,
+                    true,
+                    &info.env,
+                    &mut ctx.closures,
+                    boxed,
+                )?;
+            }
+            for method in &class.methods {
+                if let Some(body) = &method.body {
+                    plan_closures(
+                        &format!("class:{runtime_name}:{}", method.name),
+                        &method.params,
+                        body,
+                        true,
+                        &info.env,
+                        &mut ctx.closures,
+                        boxed,
+                    )?;
+                }
+            }
+            ctx.planned_classes.insert(runtime_name.clone());
+            register_closure_signatures(ctx, types)?;
+            compile_closures(ctx, sdk, types, boxed)?;
+        }
+
+        let key = format!("class:{runtime_name}:new");
         let boxed_names = boxed.get(&key).cloned().unwrap_or_default();
         let (code, index) = {
             let mut compiler = FnCompiler::new(
                 ctx,
-                functions,
                 sdk,
                 types,
-                Ty::Class(class.name.clone()),
+                Ty::Class(runtime_name.clone()),
                 boxed_names,
-                generic_env(&class.type_params),
+                info.env.clone(),
                 0,
                 false,
             );
-            compiler.compile_class_new(&info, class)?;
+            compiler.compile_class_new(&info, &class)?;
             (compiler.asm.finish().0, info.new_function)
         };
         ctx.builder.code(index, code);
 
         for method in &class.methods {
             let method_info = info.methods[&method.name].clone();
-            let key = format!("class:{}:{}", class.name, method.name);
+            let key = format!("class:{runtime_name}:{}", method.name);
             let boxed_names = boxed.get(&key).cloned().unwrap_or_default();
             let (code, index) = {
                 let mut compiler = FnCompiler::new(
                     ctx,
-                    functions,
                     sdk,
                     types,
                     method_info.ret.clone(),
                     boxed_names,
-                    generic_env(&class.type_params),
+                    info.env.clone(),
                     1,
                     method.is_async,
                 );
-                compiler.compile_method(&method_info, method, &class.name)?;
+                compiler.compile_method(&method_info, method, &runtime_name)?;
                 (compiler.asm.finish().0, method_info.index)
             };
             ctx.builder.code(index, code);
         }
+        ctx.compiled_classes.insert(runtime_name);
     }
     Ok(())
 }
 
 fn compile_closures(
     ctx: &mut ModuleContext,
-    functions: &BTreeMap<String, FunctionInfo>,
     sdk: &Sdk,
     types: &TypeTable,
     boxed: &BTreeMap<String, BTreeSet<String>>,
@@ -669,17 +807,16 @@ fn compile_closures(
             let (code, index) = {
                 let mut compiler = FnCompiler::new(
                     ctx,
-                    functions,
                     sdk,
                     types,
                     if info.ret == Ty::Any {
                         Ty::Any
                     } else {
-                        types.resolve(&info.ret)?
+                        types.resolve_with(&info.ret, &info.env)?
                     },
                     boxed_names,
-                    BTreeMap::new(),
-                    1,
+                    info.env.clone(),
+                    if info.dynamic_this { 2 } else { 1 },
                     info.is_async,
                 );
                 compiler.compile_closure(&info)?;
@@ -690,6 +827,64 @@ fn compile_closures(
                 info.compiled = true;
             }
         }
+    }
+    Ok(())
+}
+
+fn compile_specializations(
+    ctx: &mut ModuleContext,
+    sdk: &Sdk,
+    types: &TypeTable,
+    boxed: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), Error> {
+    while let Some(key) = ctx.pending_specializations.pop() {
+        if ctx.compiled_specializations.contains(&key) {
+            continue;
+        }
+        let Some(decl) = ctx.specialization_decls.get(&key).cloned() else {
+            continue;
+        };
+        let env = ctx
+            .specialization_envs
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let info = ctx.functions[&key].clone();
+        let body = decl
+            .body
+            .as_ref()
+            .ok_or_else(|| Error::new(decl.span, "generic function needs a body"))?;
+        let plan_key = format!("spec:{key}");
+        plan_closures(
+            &plan_key,
+            &decl.params,
+            body,
+            false,
+            &env,
+            &mut ctx.closures,
+            boxed,
+        )?;
+        register_closure_signatures(ctx, types)?;
+        compile_closures(ctx, sdk, types, boxed)?;
+        let boxed_names = boxed.get(&plan_key).cloned().unwrap_or_default();
+        let (code, index) = {
+            let mut compiler = FnCompiler::new(
+                ctx,
+                sdk,
+                types,
+                info.ret.clone(),
+                boxed_names,
+                env,
+                0,
+                decl.is_async,
+            );
+            compiler.compile_parameters(&decl.params)?;
+            compiler.compile_block(body)?;
+            compiler.emit_default_return(decl.span)?;
+            (compiler.asm.finish().0, info.index)
+        };
+        ctx.builder.code(index, code);
+        ctx.compiled_specializations.insert(key);
     }
     Ok(())
 }
@@ -722,9 +917,11 @@ fn plan_closures(
     params: &[Param],
     body: &Block,
     has_this: bool,
+    env: &BTreeMap<String, Ty>,
     closures: &mut BTreeMap<usize, ClosureInfo>,
     boxed: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), Error> {
+    let before: BTreeSet<usize> = closures.keys().copied().collect();
     let mut scopes = Vec::new();
     let mut root = BTreeSet::new();
     if has_this {
@@ -735,6 +932,11 @@ fn plan_closures(
     }
     scopes.push(root);
     free_block(body, &mut scopes, closures, boxed, key);
+    for (id, info) in closures.iter_mut() {
+        if !before.contains(id) {
+            info.env = env.clone();
+        }
+    }
     Ok(())
 }
 
@@ -1027,6 +1229,8 @@ fn free_expr(
             body,
             ret,
             is_async,
+            dynamic_this,
+            this_ty,
             ..
         } => {
             let mut inner = Vec::new();
@@ -1055,9 +1259,13 @@ fn free_expr(
                     ret: ret.clone(),
                     body: body.clone(),
                     is_async: *is_async,
+                    dynamic_this: *dynamic_this,
+                    this_ty: this_ty.clone(),
                     captures: captures.clone(),
                     capture_types: BTreeMap::new(),
+                    env: BTreeMap::new(),
                     compiled: false,
+                    registered: false,
                 },
             );
             free.extend(captures);
@@ -1099,10 +1307,21 @@ struct ModuleContext {
     structs: BTreeMap<usize, u32>,
     closures: BTreeMap<usize, ClosureInfo>,
     classes: BTreeMap<String, ClassInfo>,
+    class_decls: BTreeMap<String, ClassDecl>,
+    pending_classes: Vec<String>,
+    compiled_classes: BTreeSet<String>,
+    planned_classes: BTreeSet<String>,
     enums: BTreeMap<String, EnumInfo>,
     thunks: Vec<ThunkInfo>,
     import_thunks: BTreeMap<usize, u32>,
     namespaces: BTreeSet<String>,
+    functions: BTreeMap<String, FunctionInfo>,
+    generic_functions: BTreeMap<String, Function>,
+    pending_specializations: Vec<String>,
+    specialization_envs: BTreeMap<String, BTreeMap<String, Ty>>,
+    specialization_decls: BTreeMap<String, Function>,
+    compiled_specializations: BTreeSet<String>,
+    next_closure_id: usize,
 }
 
 impl ModuleContext {
@@ -1537,7 +1756,6 @@ impl PreparedTarget {
 struct FnCompiler<'a> {
     asm: Assembler,
     ctx: &'a mut ModuleContext,
-    functions: &'a BTreeMap<String, FunctionInfo>,
     sdk: &'a Sdk,
     types: &'a TypeTable,
     scopes: Vec<BTreeMap<String, Var>>,
@@ -1562,7 +1780,6 @@ impl<'a> FnCompiler<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         ctx: &'a mut ModuleContext,
-        functions: &'a BTreeMap<String, FunctionInfo>,
         sdk: &'a Sdk,
         types: &'a TypeTable,
         ret: Ty,
@@ -1574,7 +1791,6 @@ impl<'a> FnCompiler<'a> {
         Self {
             asm: Assembler::new(),
             ctx,
-            functions,
             sdk,
             types,
             scopes: Vec::new(),
@@ -2375,9 +2591,10 @@ impl<'a> FnCompiler<'a> {
             Expr::Call {
                 callee,
                 args,
+                type_args,
                 optional,
                 span,
-            } => self.call(callee, args, *optional, *span),
+            } => self.call(callee, args, type_args, *optional, *span),
             Expr::New {
                 callee,
                 args,
@@ -2455,7 +2672,13 @@ impl<'a> FnCompiler<'a> {
         if name == "this" {
             return Err(Error::new(span, "`this` is not available here"));
         }
-        if let Some(function) = self.functions.get(name) {
+        if self.ctx.generic_functions.contains_key(name) {
+            return Err(Error::new(
+                span,
+                format!("generic function '{name}' needs type arguments at a call site"),
+            ));
+        }
+        if let Some(function) = self.ctx.functions.get(name).cloned() {
             let reg = self.alloc_temp()?;
             self.asm.ref_func(reg, function.index);
             return Ok((
@@ -2463,6 +2686,7 @@ impl<'a> FnCompiler<'a> {
                 Ty::Function {
                     params: function.params.clone(),
                     ret: Box::new(function.ret.clone()),
+                    dynamic_this: false,
                 },
             ));
         }
@@ -2476,6 +2700,7 @@ impl<'a> FnCompiler<'a> {
                 Ty::Function {
                     params: entry.params.clone(),
                     ret: Box::new(entry.ret.clone()),
+                    dynamic_this: false,
                 },
             ));
         }
@@ -2488,6 +2713,7 @@ impl<'a> FnCompiler<'a> {
                 Ty::Function {
                     params: info.new_params.clone(),
                     ret: Box::new(Ty::Class(name.to_string())),
+                    dynamic_this: false,
                 },
             ));
         }
@@ -2505,7 +2731,7 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn jsx_tag(&mut self, name: &str, _span: Span) -> Result<(u8, Ty), Error> {
-        if let Some(function) = self.functions.get(name) {
+        if let Some(function) = self.ctx.functions.get(name).cloned() {
             let reg = self.alloc_temp()?;
             self.asm.ref_func(reg, function.index);
             return Ok((
@@ -2513,6 +2739,7 @@ impl<'a> FnCompiler<'a> {
                 Ty::Function {
                     params: function.params.clone(),
                     ret: Box::new(function.ret.clone()),
+                    dynamic_this: false,
                 },
             ));
         }
@@ -2526,6 +2753,7 @@ impl<'a> FnCompiler<'a> {
                 Ty::Function {
                     params: entry.params.clone(),
                     ret: Box::new(entry.ret.clone()),
+                    dynamic_this: false,
                 },
             ));
         }
@@ -2537,6 +2765,7 @@ impl<'a> FnCompiler<'a> {
                 Ty::Function {
                     params: info.new_params.clone(),
                     ret: Box::new(Ty::Class(name.to_string())),
+                    dynamic_this: false,
                 },
             ));
         }
@@ -2943,11 +3172,12 @@ impl<'a> FnCompiler<'a> {
         &mut self,
         callee: &Expr,
         args: &[CallArg],
+        type_args: &[Ty],
         optional: bool,
         span: Span,
     ) -> Result<(u8, Ty), Error> {
         let mark = self.temps;
-        let target = self.resolve_target(callee, args)?;
+        let target = self.resolve_target(callee, args, type_args)?;
         match target {
             CallTarget::MapMethod {
                 object,
@@ -2998,7 +3228,13 @@ impl<'a> FnCompiler<'a> {
                 params,
                 ret,
                 is_async,
+                dynamic_this,
             } => {
+                let receiver = if dynamic_this {
+                    receiver_of(&callee)
+                } else {
+                    None
+                };
                 if optional {
                     self.temps = mark;
                     let dest = self.alloc_temp()?;
@@ -3008,7 +3244,21 @@ impl<'a> FnCompiler<'a> {
                     let null_label = self.fresh_label("opt_null");
                     let end_label = self.fresh_label("opt_end");
                     self.asm.br_if(nullish, &null_label);
-                    self.call_closure_into(closure_reg, &params, &ret, is_async, args, span, dest)?;
+                    let this_reg = match &receiver {
+                        Some(receiver) => Some(self.expression(receiver)?.0),
+                        None => None,
+                    };
+                    self.call_closure_into(
+                        closure_reg,
+                        &params,
+                        &ret,
+                        is_async,
+                        dynamic_this,
+                        this_reg,
+                        args,
+                        span,
+                        dest,
+                    )?;
                     self.asm.jump(&end_label);
                     self.asm.label(&null_label);
                     self.asm.const_null(dest);
@@ -3017,11 +3267,17 @@ impl<'a> FnCompiler<'a> {
                     return Ok((dest, Ty::Union(vec![ret, Ty::Null])));
                 }
                 let (closure_reg, _) = self.expression(&callee)?;
+                let this_reg = match &receiver {
+                    Some(receiver) => Some(self.expression(receiver)?.0),
+                    None => None,
+                };
                 let (dest, ty) = self.call_closure(
                     closure_reg,
                     &params,
                     &ret,
                     is_async,
+                    dynamic_this,
+                    this_reg,
                     args,
                     span,
                     Some(mark),
@@ -3029,14 +3285,52 @@ impl<'a> FnCompiler<'a> {
                 self.temps = mark + 1;
                 Ok((dest, ty))
             }
+            CallTarget::Dynamic { callee } => self.dynamic_call(&callee, args, span, mark),
         }
     }
 
-    fn resolve_target(&mut self, callee: &Expr, args: &[CallArg]) -> Result<CallTarget, Error> {
+    fn dynamic_call(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        span: Span,
+        mark: u8,
+    ) -> Result<(u8, Ty), Error> {
+        let (closure_reg, _) = self.expression(callee)?;
+        let mut registers = Vec::new();
+        for arg in args {
+            let CallArg::Value(value) = arg else {
+                return Err(Error::new(
+                    value_span(arg),
+                    "spread arguments need a statically known function signature",
+                ));
+            };
+            let (reg, _) = self.expression(value)?;
+            registers.push(reg);
+        }
+        self.temps = mark;
+        let dest = self.alloc_temp()?;
+        for (index, reg) in registers.iter().enumerate() {
+            self.asm.reg(Op::Mov, index as u8, *reg);
+        }
+        self.asm
+            .call_closure(dest, closure_reg, registers.len() as u8);
+        self.temps = mark + 1;
+        let _ = span;
+        Ok((dest, Ty::Any))
+    }
+
+    fn resolve_target(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        type_args: &[Ty],
+    ) -> Result<CallTarget, Error> {
         if let Expr::Closure {
             params,
             ret,
             is_async,
+            dynamic_this,
             ..
         } = callee
         {
@@ -3054,6 +3348,7 @@ impl<'a> FnCompiler<'a> {
                 params,
                 ret,
                 is_async: *is_async,
+                dynamic_this: *dynamic_this,
             });
         }
         if let Expr::Member {
@@ -3080,14 +3375,16 @@ impl<'a> FnCompiler<'a> {
             // Method on a class instance.
             if let Some(object_ty) = self.infer_expr_type(object) {
                 let object_ty = non_nullish(&object_ty).unwrap_or(object_ty);
-                if let Ty::Class(class_name) = &object_ty
-                    && let Some(class) = self.ctx.classes.get(class_name.as_str())
-                    && let Some(method) = class.methods.get(name)
-                {
-                    return Ok(CallTarget::Method {
-                        info: method.clone(),
-                        object: (**object).clone(),
-                    });
+                if let Ty::Class(class_name) = &object_ty {
+                    self.ensure_class(class_name)?;
+                    if let Some(class) = self.ctx.classes.get(class_name.as_str())
+                        && let Some(method) = class.methods.get(name)
+                    {
+                        return Ok(CallTarget::Method {
+                            info: method.clone(),
+                            object: (**object).clone(),
+                        });
+                    }
                 }
                 if let Ty::Applied { name: map_name, .. } = &object_ty
                     && map_name == "Map"
@@ -3104,21 +3401,41 @@ impl<'a> FnCompiler<'a> {
         // Function-valued local or field.
         if let Some(function_ty) = self.infer_expr_type(callee) {
             let function_ty = non_nullish(&function_ty).unwrap_or(function_ty);
-            if let Ty::Function { params, ret } = function_ty {
+            if let Ty::Function {
+                params,
+                ret,
+                dynamic_this,
+            } = function_ty
+            {
                 return Ok(CallTarget::Closure {
                     callee: callee.clone(),
                     params,
                     ret: *ret,
                     is_async: false,
+                    dynamic_this,
                 });
             }
+        }
+
+        // A dynamic function value (for example the result of a decorator)
+        // can be called without a static signature.
+        if matches!(self.infer_expr_type(callee), Some(Ty::Any)) {
+            return Ok(CallTarget::Dynamic {
+                callee: callee.clone(),
+            });
         }
 
         if let Some(path) = callee_path(callee) {
             if path.len() == 1 {
                 let name = &path[0];
-                if self.functions.contains_key(name) {
-                    return Ok(CallTarget::Local(self.functions[name].clone()));
+                if self.ctx.generic_functions.contains_key(name)
+                    && let Some(info) =
+                        self.specialize_generic(name, type_args, args, callee.span())?
+                {
+                    return Ok(CallTarget::Local(info));
+                }
+                if self.ctx.functions.contains_key(name) {
+                    return Ok(CallTarget::Local(self.ctx.functions[name].clone()));
                 }
                 if let Some(index) = self.ctx.imports.named.get(name) {
                     return Ok(CallTarget::Import(*index));
@@ -3133,7 +3450,13 @@ impl<'a> FnCompiler<'a> {
             } else if path.len() == 2 {
                 if self.ctx.namespaces.contains(&path[0]) {
                     let name = &path[1];
-                    if let Some(function) = self.functions.get(name) {
+                    if self.ctx.generic_functions.contains_key(name)
+                        && let Some(info) =
+                            self.specialize_generic(name, type_args, args, callee.span())?
+                    {
+                        return Ok(CallTarget::Local(info));
+                    }
+                    if let Some(function) = self.ctx.functions.get(name).cloned() {
                         return Ok(CallTarget::Local(function.clone()));
                     }
                     return Err(Error::new(
@@ -3143,7 +3466,13 @@ impl<'a> FnCompiler<'a> {
                 }
                 if self.ctx.imports.user_namespaces.contains(&path[0]) {
                     let name = &path[1];
-                    if let Some(function) = self.functions.get(name) {
+                    if self.ctx.generic_functions.contains_key(name)
+                        && let Some(info) =
+                            self.specialize_generic(name, type_args, args, callee.span())?
+                    {
+                        return Ok(CallTarget::Local(info));
+                    }
+                    if let Some(function) = self.ctx.functions.get(name).cloned() {
                         return Ok(CallTarget::Local(function.clone()));
                     }
                     return Err(Error::new(
@@ -3182,6 +3511,88 @@ impl<'a> FnCompiler<'a> {
             callee.span(),
             "cannot resolve call target; import the function or use a function value",
         ))
+    }
+
+    fn specialize_generic(
+        &mut self,
+        name: &str,
+        type_args: &[Ty],
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<Option<FunctionInfo>, Error> {
+        let Some(decl) = self.ctx.generic_functions.get(name).cloned() else {
+            return Ok(None);
+        };
+        let concrete = if type_args.is_empty() {
+            self.infer_generic_arguments(&decl, args)
+        } else {
+            type_args
+                .iter()
+                .map(|ty| self.resolve(ty))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        if concrete.len() != decl.type_params.len() {
+            return Err(Error::new(
+                span,
+                format!(
+                    "generic function '{}' needs {} type arguments, got {}",
+                    name,
+                    decl.type_params.len(),
+                    concrete.len()
+                ),
+            ));
+        }
+        let key = specialization_key(name, &concrete);
+        if let Some(info) = self.ctx.functions.get(&key) {
+            return Ok(Some(info.clone()));
+        }
+        let mut env = BTreeMap::new();
+        for (param, arg) in decl.type_params.iter().zip(&concrete) {
+            env.insert(param.clone(), arg.clone());
+        }
+        let params = resolve_params(self.types, &decl.params, &env)?;
+        let ret = self.types.resolve_with(&decl.ret, &env)?;
+        let signature = self
+            .ctx
+            .builder
+            .type_function(&avm_types(&params), avm_result(&ret));
+        let index = self.ctx.builder.function(signature, REGISTER_COUNT);
+        let info = FunctionInfo {
+            index,
+            params,
+            required: required_params(&decl.params),
+            rest: decl.params.last().map(|param| param.rest).unwrap_or(false),
+            ret,
+            is_async: decl.is_async,
+        };
+        self.ctx.functions.insert(key.clone(), info.clone());
+        self.ctx.specialization_envs.insert(key.clone(), env);
+        let mut specialization = decl;
+        let mut next = self.ctx.next_closure_id;
+        renumber_closures(&mut specialization, &mut next);
+        self.ctx.next_closure_id = next;
+        self.ctx
+            .specialization_decls
+            .insert(key.clone(), specialization);
+        self.ctx.pending_specializations.push(key);
+        Ok(Some(info))
+    }
+
+    fn infer_generic_arguments(&self, decl: &Function, args: &[CallArg]) -> Vec<Ty> {
+        let params: BTreeSet<String> = decl.type_params.iter().cloned().collect();
+        let mut bounds = BTreeMap::new();
+        for (param, arg) in decl.params.iter().zip(args) {
+            let CallArg::Value(value) = arg else {
+                continue;
+            };
+            if let Some(actual) = self.infer_expr_type(value) {
+                unify_type(&param.ty, &actual, &params, &mut bounds);
+            }
+        }
+        decl.type_params
+            .iter()
+            .map(|name| bounds.get(name).cloned().unwrap_or(Ty::Any))
+            .collect()
     }
 
     fn add_linker(&mut self, path: &str) -> Result<usize, Error> {
@@ -3328,6 +3739,8 @@ impl<'a> FnCompiler<'a> {
         params: &[Ty],
         ret: &Ty,
         is_async: bool,
+        dynamic_this: bool,
+        this_reg: Option<u8>,
         args: &[CallArg],
         span: Span,
         mark: Option<u8>,
@@ -3336,7 +3749,17 @@ impl<'a> FnCompiler<'a> {
             self.temps = mark;
         }
         let dest = self.alloc_temp()?;
-        let ty = self.call_closure_into(closure_reg, params, ret, is_async, args, span, dest)?;
+        let ty = self.call_closure_into(
+            closure_reg,
+            params,
+            ret,
+            is_async,
+            dynamic_this,
+            this_reg,
+            args,
+            span,
+            dest,
+        )?;
         Ok((dest, ty))
     }
 
@@ -3347,24 +3770,37 @@ impl<'a> FnCompiler<'a> {
         params: &[Ty],
         ret: &Ty,
         is_async: bool,
+        dynamic_this: bool,
+        this_reg: Option<u8>,
         args: &[CallArg],
         span: Span,
         dest: u8,
     ) -> Result<Ty, Error> {
         let registers = self.prepare_args(args, params, params.len(), false, span)?;
-        for (index, reg) in registers.iter().enumerate() {
-            self.asm.reg(Op::Mov, index as u8, *reg);
+        let offset = if dynamic_this { 1 } else { 0 };
+        if dynamic_this {
+            let this_reg = match this_reg {
+                Some(reg) => reg,
+                None => {
+                    let reg = self.alloc_temp()?;
+                    self.asm.const_unit(reg);
+                    reg
+                }
+            };
+            self.asm.reg(Op::Mov, 0, this_reg);
         }
+        for (index, reg) in registers.iter().enumerate() {
+            self.asm.reg(Op::Mov, (index + offset) as u8, *reg);
+        }
+        let argc = (registers.len() + offset) as u8;
         if is_async {
-            self.asm
-                .spawn_closure(dest, closure_reg, registers.len() as u8);
+            self.asm.spawn_closure(dest, closure_reg, argc);
             Ok(Ty::Applied {
                 name: "Task".to_string(),
                 args: vec![ret.clone()],
             })
         } else {
-            self.asm
-                .call_closure(dest, closure_reg, registers.len() as u8);
+            self.asm.call_closure(dest, closure_reg, argc);
             Ok(ret.clone())
         }
     }
@@ -3589,23 +4025,61 @@ impl<'a> FnCompiler<'a> {
                     },
                 ));
             }
-            if let Some(info) = self.ctx.classes.get(name).cloned() {
-                let local_mark = self.temps;
-                let registers = self.prepare_args(
-                    args,
-                    &info.new_params,
-                    info.new_required,
-                    info.new_rest,
-                    span,
-                )?;
-                for (index, reg) in registers.iter().enumerate() {
-                    self.asm.reg(Op::Mov, index as u8, *reg);
+            if let Some(class) = self.ctx.class_decls.get(name).cloned() {
+                let runtime_name = if class.type_params.is_empty() {
+                    name.clone()
+                } else {
+                    let concrete = if type_args.is_empty() {
+                        match &class.constructor {
+                            Some(constructor) => {
+                                let mut constructor = constructor.clone();
+                                constructor.type_params = class.type_params.clone();
+                                self.infer_generic_arguments(&constructor, args)
+                            }
+                            None => vec![Ty::Any; class.type_params.len()],
+                        }
+                    } else {
+                        type_args
+                            .iter()
+                            .map(|ty| self.resolve(ty))
+                            .collect::<Result<Vec<_>, _>>()?
+                    };
+                    if concrete.len() != class.type_params.len() {
+                        return Err(Error::new(
+                            span,
+                            format!(
+                                "generic class '{}' needs {} type arguments, got {}",
+                                name,
+                                class.type_params.len(),
+                                concrete.len()
+                            ),
+                        ));
+                    }
+                    let ty = self.types.specialize_class(name, &concrete)?;
+                    let Ty::Class(runtime_name) = ty else {
+                        return Err(Error::plain("class specialisation did not produce a class"));
+                    };
+                    self.ensure_class(&runtime_name)?;
+                    runtime_name
+                };
+                if let Some(info) = self.ctx.classes.get(&runtime_name).cloned() {
+                    let local_mark = self.temps;
+                    let registers = self.prepare_args(
+                        args,
+                        &info.new_params,
+                        info.new_required,
+                        info.new_rest,
+                        span,
+                    )?;
+                    for (index, reg) in registers.iter().enumerate() {
+                        self.asm.reg(Op::Mov, index as u8, *reg);
+                    }
+                    self.asm.call(info.new_function, registers.len() as u8);
+                    self.temps = local_mark;
+                    let dest = self.alloc_temp()?;
+                    self.asm.reg(Op::Mov, dest, 0);
+                    return Ok((dest, Ty::Class(runtime_name)));
                 }
-                self.asm.call(info.new_function, registers.len() as u8);
-                self.temps = local_mark;
-                let dest = self.alloc_temp()?;
-                self.asm.reg(Op::Mov, dest, 0);
-                return Ok((dest, Ty::Class(name.clone())));
             }
         }
         Err(Error::new(span, "`new` needs a class name or `Map`"))
@@ -3700,6 +4174,7 @@ impl<'a> FnCompiler<'a> {
             Ty::Function {
                 params,
                 ret: Box::new(ret),
+                dynamic_this: info.dynamic_this,
             },
         ))
     }
@@ -3728,6 +4203,28 @@ impl<'a> FnCompiler<'a> {
         let mark = self.temps;
         let dest = self.alloc_temp()?;
         let (reg, ty) = self.expression(value)?;
+        if let Ty::Class(class_name) = &ty {
+            let class_name = class_name.clone();
+            self.ensure_class(&class_name)?;
+            let name = match op {
+                UnaryOp::Neg => "__operator_neg",
+                UnaryOp::Not => "__operator_not",
+                UnaryOp::BitNot => "__operator_bitnot",
+            };
+            if let Some(method) = self.operator_named(&class_name, name) {
+                if !method.params.is_empty() {
+                    return Err(Error::new(
+                        span,
+                        "a unary operator overload must take no parameters",
+                    ));
+                }
+                self.asm.reg(Op::Mov, 0, reg);
+                self.asm.call(method.index, 1);
+                self.asm.reg(Op::Mov, dest, 0);
+                self.temps = mark + 1;
+                return Ok((dest, method.ret));
+            }
+        }
         match op {
             UnaryOp::Neg => match ty {
                 Ty::Int => {
@@ -4091,6 +4588,25 @@ impl<'a> FnCompiler<'a> {
         b: u8,
         span: Span,
     ) -> Result<Ty, Error> {
+        if let Ty::Class(class_name) = left {
+            self.ensure_class(class_name)?;
+            if let Some(method) = self.operator_method(class_name, op) {
+                if method.params.len() != 1 {
+                    return Err(Error::new(
+                        span,
+                        format!(
+                            "operator '{}' must take one parameter",
+                            operator_method_name(op)
+                        ),
+                    ));
+                }
+                self.asm.reg(Op::Mov, 0, a);
+                self.asm.reg(Op::Mov, 1, b);
+                self.asm.call(method.index, 2);
+                self.asm.reg(Op::Mov, dest, 0);
+                return Ok(method.ret);
+            }
+        }
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && (left.is_nullish() || right.is_nullish()) {
             return self.nullish_equality(op == BinaryOp::Eq, left, right, dest, a, b);
         }
@@ -4420,7 +4936,7 @@ impl<'a> FnCompiler<'a> {
         Ok(array)
     }
 
-    fn compile_class_new(&mut self, info: &ClassInfo, class: &ClassDecl) -> Result<(), Error> {
+    fn compile_class_new(&mut self, info: &ClassInfo, _class: &ClassDecl) -> Result<(), Error> {
         self.allow_readonly = true;
         self.scopes.push(BTreeMap::new());
         let this_reg = self.alloc_temp()?;
@@ -4432,7 +4948,7 @@ impl<'a> FnCompiler<'a> {
             "this",
             Var {
                 reg: this_local,
-                ty: Ty::Class(class.name.clone()),
+                ty: Ty::Class(info.name.clone()),
                 mutable: false,
                 boxed: self.boxed.contains("this"),
             },
@@ -4549,6 +5065,23 @@ impl<'a> FnCompiler<'a> {
         self.scopes.push(BTreeMap::new());
         let env_reg = self.alloc_local()?;
         self.asm.reg(Op::Mov, env_reg, 0);
+        if info.dynamic_this {
+            let this_reg = self.alloc_local()?;
+            self.asm.reg(Op::Mov, this_reg, 1);
+            let this_ty = match &info.this_ty {
+                Some(ty) => self.resolve(ty)?,
+                None => Ty::Any,
+            };
+            self.define(
+                "this",
+                Var {
+                    reg: this_reg,
+                    ty: this_ty,
+                    mutable: false,
+                    boxed: self.boxed.contains("this"),
+                },
+            )?;
+        }
         for (index, name) in info.captures.iter().enumerate() {
             let ty = info.capture_types.get(name).cloned().unwrap_or(Ty::Any);
             let value = self.alloc_temp()?;
@@ -4568,6 +5101,7 @@ impl<'a> FnCompiler<'a> {
             )?;
             self.temps = 0;
         }
+        self.arg_offset = if info.dynamic_this { 2 } else { 1 };
         self.compile_parameters(&info.params)?;
         self.compile_block(&info.body)?;
         self.emit_default_return(Span::new(0, 0))
@@ -4910,6 +5444,45 @@ impl<'a> FnCompiler<'a> {
         None
     }
 
+    fn ensure_class(&mut self, name: &str) -> Result<(), Error> {
+        if self.ctx.classes.contains_key(name) {
+            return Ok(());
+        }
+        let Some((base, args)) = self.types.class_specialization(name) else {
+            return Ok(());
+        };
+        let Some(mut class) = self.ctx.class_decls.get(&base).cloned() else {
+            return Ok(());
+        };
+        let mut next = self.ctx.next_closure_id;
+        if let Some(constructor) = &mut class.constructor {
+            renumber_closures(constructor, &mut next);
+        }
+        for method in &mut class.methods {
+            renumber_closures(method, &mut next);
+        }
+        self.ctx.next_closure_id = next;
+        let mut env = BTreeMap::new();
+        for (param, arg) in class.type_params.iter().zip(&args) {
+            env.insert(param.clone(), arg.clone());
+        }
+        build_class(self.ctx, &class, self.types, name, &env, true)?;
+        Ok(())
+    }
+
+    fn operator_method(&self, class_name: &str, op: BinaryOp) -> Option<MethodInfo> {
+        let name = operator_method_name(op);
+        self.operator_named(class_name, name)
+    }
+
+    fn operator_named(&self, class_name: &str, name: &str) -> Option<MethodInfo> {
+        self.ctx
+            .classes
+            .get(class_name)
+            .and_then(|class| class.methods.get(name))
+            .cloned()
+    }
+
     fn field(&self, ty: &Ty, name: &str, span: Span) -> Result<(usize, Ty), Error> {
         self.types
             .field(ty, name)
@@ -5067,6 +5640,46 @@ impl<'a> FnCompiler<'a> {
     fn infer_expr_type(&self, expression: &Expr) -> Option<Ty> {
         match expression {
             Expr::Var(name, _) => self.lookup_optional(name).map(|var| var.ty),
+            Expr::Int(..) => Some(Ty::Int),
+            Expr::Long(..) => Some(Ty::Long),
+            Expr::Float(..) => Some(Ty::Float),
+            Expr::Bool(..) => Some(Ty::Bool),
+            Expr::Str(..) => Some(Ty::String),
+            Expr::Null(..) => Some(Ty::Null),
+            Expr::Undefined(..) => Some(Ty::Undefined),
+            Expr::Array(entries, _) => {
+                let mut element = None;
+                for entry in entries {
+                    let ArrayEntry::Value(value) = entry else {
+                        return Some(Ty::Array(Box::new(Ty::Any)));
+                    };
+                    let ty = self.infer_expr_type(value)?;
+                    element = match element {
+                        None => Some(ty),
+                        Some(existing) if existing == ty => Some(existing),
+                        Some(_) => Some(Ty::Any),
+                    };
+                }
+                Some(Ty::Array(Box::new(element.unwrap_or(Ty::Any))))
+            }
+            Expr::Object(entries, _) => {
+                let mut fields = Vec::new();
+                for entry in entries {
+                    match entry {
+                        ObjectEntry::Field { name, value, span } => fields.push(Field {
+                            name: name.clone(),
+                            ty: self.infer_expr_type(value).unwrap_or(Ty::Any),
+                            optional: false,
+                            readonly: false,
+                            span: *span,
+                        }),
+                        ObjectEntry::Spread { .. } => return None,
+                    }
+                }
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
+                Some(Ty::Object(fields))
+            }
+            Expr::NonNull { value, .. } => self.infer_expr_type(value),
             Expr::Member { object, name, .. } | Expr::OptionalMember { object, name, .. } => {
                 let object_ty = self.infer_expr_type(object)?;
                 let object_ty = self.types.resolve(&object_ty).ok()?;
@@ -5083,7 +5696,27 @@ impl<'a> FnCompiler<'a> {
                     _ => None,
                 }
             }
-            Expr::Closure { .. } => None,
+            Expr::Closure {
+                params,
+                ret,
+                dynamic_this,
+                ..
+            } => {
+                let params = params
+                    .iter()
+                    .map(|param| self.resolve(&param.ty).unwrap_or(Ty::Any))
+                    .collect();
+                let ret = if *ret == Ty::Any {
+                    Ty::Any
+                } else {
+                    self.resolve(ret).unwrap_or(Ty::Any)
+                };
+                Some(Ty::Function {
+                    params,
+                    ret: Box::new(ret),
+                    dynamic_this: *dynamic_this,
+                })
+            }
             _ => None,
         }
     }
@@ -5153,4 +5786,535 @@ fn value_span(arg: &CallArg) -> Span {
     match arg {
         CallArg::Value(value) | CallArg::Spread(value, _) => value.span(),
     }
+}
+
+fn specialization_key(name: &str, args: &[Ty]) -> String {
+    let inner = args.iter().map(Ty::name).collect::<Vec<_>>().join(",");
+    format!("{name}<{inner}>")
+}
+
+fn unify_type(
+    pattern: &Ty,
+    actual: &Ty,
+    params: &BTreeSet<String>,
+    bounds: &mut BTreeMap<String, Ty>,
+) {
+    match pattern {
+        Ty::Generic(name) => {
+            bounds.entry(name.clone()).or_insert_with(|| actual.clone());
+        }
+        Ty::Named(name) if params.contains(name) => {
+            bounds.entry(name.clone()).or_insert_with(|| actual.clone());
+        }
+        Ty::Array(element) => {
+            if let Ty::Array(actual) = actual {
+                unify_type(element, actual, params, bounds);
+            }
+        }
+        Ty::Applied { name, args } => {
+            if let Ty::Applied {
+                name: actual_name,
+                args: actual_args,
+            } = actual
+                && name == actual_name
+                && args.len() == actual_args.len()
+            {
+                for (pattern, actual) in args.iter().zip(actual_args) {
+                    unify_type(pattern, actual, params, bounds);
+                }
+            }
+        }
+        Ty::Object(fields) => {
+            if let Ty::Object(actual_fields) = actual {
+                for field in fields {
+                    if let Some(actual_field) = actual_fields
+                        .iter()
+                        .find(|actual| actual.name == field.name)
+                    {
+                        unify_type(&field.ty, &actual_field.ty, params, bounds);
+                    }
+                }
+            }
+        }
+        Ty::Function {
+            params: fn_params,
+            ret,
+            ..
+        } => {
+            if let Ty::Function {
+                params: actual_params,
+                ret: actual_ret,
+                ..
+            } = actual
+                && fn_params.len() == actual_params.len()
+            {
+                for (pattern, actual) in fn_params.iter().zip(actual_params) {
+                    unify_type(pattern, actual, params, bounds);
+                }
+                unify_type(ret, actual_ret, params, bounds);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn renumber_closures(function: &mut Function, next: &mut usize) {
+    for param in &mut function.params {
+        renumber_pattern(&mut param.pattern, next);
+        if let Some(default) = &mut param.default {
+            renumber_expr(default, next);
+        }
+    }
+    if let Some(body) = &mut function.body {
+        renumber_block(body, next);
+    }
+}
+
+fn renumber_pattern(pattern: &mut Pattern, next: &mut usize) {
+    match pattern {
+        Pattern::Name(..) => {}
+        Pattern::Default { pattern, value, .. } => {
+            renumber_pattern(pattern, next);
+            renumber_expr(value, next);
+        }
+        Pattern::Object { fields, rest, .. } => {
+            for (_, pattern, _) in fields {
+                renumber_pattern(pattern, next);
+            }
+            if let Some(rest) = rest {
+                renumber_pattern(rest, next);
+            }
+        }
+        Pattern::Array { elements, rest, .. } => {
+            for pattern in elements {
+                renumber_pattern(pattern, next);
+            }
+            if let Some(rest) = rest {
+                renumber_pattern(rest, next);
+            }
+        }
+    }
+}
+
+fn renumber_block(block: &mut Block, next: &mut usize) {
+    for statement in &mut block.statements {
+        renumber_stmt(statement, next);
+    }
+}
+
+fn renumber_stmt(statement: &mut Stmt, next: &mut usize) {
+    match statement {
+        Stmt::Let { pattern, value, .. } => {
+            renumber_pattern(pattern, next);
+            renumber_expr(value, next);
+        }
+        Stmt::Assign { target, value, .. } | Stmt::CompoundAssign { target, value, .. } => {
+            renumber_expr(target, next);
+            renumber_expr(value, next);
+        }
+        Stmt::Expr(expression) => renumber_expr(expression, next),
+        Stmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            renumber_expr(condition, next);
+            renumber_block(then_block, next);
+            if let Some(else_block) = else_block {
+                renumber_block(else_block, next);
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            renumber_expr(condition, next);
+            renumber_block(body, next);
+        }
+        Stmt::DoWhile {
+            body, condition, ..
+        } => {
+            renumber_block(body, next);
+            renumber_expr(condition, next);
+        }
+        Stmt::For {
+            init,
+            condition,
+            update,
+            body,
+            ..
+        } => {
+            if let Some(init) = init {
+                renumber_stmt(init, next);
+            }
+            if let Some(condition) = condition {
+                renumber_expr(condition, next);
+            }
+            if let Some(update) = update {
+                renumber_stmt(update, next);
+            }
+            renumber_block(body, next);
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            renumber_pattern(pattern, next);
+            renumber_expr(iterable, next);
+            renumber_block(body, next);
+        }
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => {
+            renumber_pattern(pattern, next);
+            renumber_expr(object, next);
+            renumber_block(body, next);
+        }
+        Stmt::Labeled { statement, .. } => renumber_stmt(statement, next),
+        Stmt::Switch {
+            value,
+            cases,
+            default,
+            ..
+        } => {
+            renumber_expr(value, next);
+            for case in cases {
+                renumber_expr(&mut case.value, next);
+                renumber_block(&mut case.body, next);
+            }
+            if let Some(default) = default {
+                renumber_block(default, next);
+            }
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(value) = value {
+                renumber_expr(value, next);
+            }
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        Stmt::Throw { value, .. } => renumber_expr(value, next),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            renumber_block(body, next);
+            if let Some(catch) = catch {
+                renumber_pattern(&mut catch.pattern, next);
+                renumber_block(&mut catch.body, next);
+            }
+            if let Some(finally) = finally {
+                renumber_block(finally, next);
+            }
+        }
+        Stmt::With { object, body, .. } => {
+            renumber_expr(object, next);
+            renumber_block(body, next);
+        }
+    }
+}
+
+fn renumber_expr(expression: &mut Expr, next: &mut usize) {
+    match expression {
+        Expr::Int(..)
+        | Expr::Long(..)
+        | Expr::Float(..)
+        | Expr::Bool(..)
+        | Expr::Str(..)
+        | Expr::Null(..)
+        | Expr::Undefined(..)
+        | Expr::Var(..)
+        | Expr::JsxTag { .. } => {}
+        Expr::Template(parts, _) => {
+            for part in parts {
+                if let TemplatePart::Expr(expression) = part {
+                    renumber_expr(expression, next);
+                }
+            }
+        }
+        Expr::Array(entries, _) => {
+            for entry in entries {
+                match entry {
+                    ArrayEntry::Value(value) | ArrayEntry::Spread(value, _) => {
+                        renumber_expr(value, next)
+                    }
+                }
+            }
+        }
+        Expr::Object(entries, _) => {
+            for entry in entries {
+                match entry {
+                    ObjectEntry::Field { value, .. } | ObjectEntry::Spread { value, .. } => {
+                        renumber_expr(value, next)
+                    }
+                }
+            }
+        }
+        Expr::Member { object, .. }
+        | Expr::OptionalMember { object, .. }
+        | Expr::Await { value: object, .. }
+        | Expr::NonNull { value: object, .. }
+        | Expr::Delete { target: object, .. }
+        | Expr::Unary { value: object, .. }
+        | Expr::Update { target: object, .. } => renumber_expr(object, next),
+        Expr::Index { object, index, .. } | Expr::OptionalIndex { object, index, .. } => {
+            renumber_expr(object, next);
+            renumber_expr(index, next);
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
+            renumber_expr(callee, next);
+            for arg in args {
+                match arg {
+                    CallArg::Value(value) | CallArg::Spread(value, _) => renumber_expr(value, next),
+                }
+            }
+        }
+        Expr::Ternary {
+            condition,
+            then_value,
+            else_value,
+            ..
+        } => {
+            renumber_expr(condition, next);
+            renumber_expr(then_value, next);
+            renumber_expr(else_value, next);
+        }
+        Expr::Closure {
+            id, params, body, ..
+        } => {
+            *next += 1;
+            *id = *next;
+            for param in params {
+                renumber_pattern(&mut param.pattern, next);
+                if let Some(default) = &mut param.default {
+                    renumber_expr(default, next);
+                }
+            }
+            renumber_block(body, next);
+        }
+        Expr::Binary { left, right, .. } => {
+            renumber_expr(left, next);
+            renumber_expr(right, next);
+        }
+    }
+}
+
+fn operator_method_name(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "__operator_add",
+        BinaryOp::Sub => "__operator_sub",
+        BinaryOp::Mul => "__operator_mul",
+        BinaryOp::Div => "__operator_div",
+        BinaryOp::Rem => "__operator_rem",
+        BinaryOp::Pow => "__operator_pow",
+        BinaryOp::Eq => "__operator_eq",
+        BinaryOp::Ne => "__operator_ne",
+        BinaryOp::Lt => "__operator_lt",
+        BinaryOp::Le => "__operator_le",
+        BinaryOp::Gt => "__operator_gt",
+        BinaryOp::Ge => "__operator_ge",
+        BinaryOp::BitAnd => "__operator_and",
+        BinaryOp::BitOr => "__operator_or",
+        BinaryOp::BitXor => "__operator_xor",
+        BinaryOp::Shl => "__operator_shl",
+        BinaryOp::Shr => "__operator_shr",
+        BinaryOp::ShrU => "__operator_shru",
+        BinaryOp::And | BinaryOp::Or | BinaryOp::Nullish => "",
+    }
+}
+
+fn receiver_of(callee: &Expr) -> Option<Expr> {
+    match callee {
+        Expr::Member { object, .. }
+        | Expr::OptionalMember { object, .. }
+        | Expr::Index { object, .. }
+        | Expr::OptionalIndex { object, .. } => Some((**object).clone()),
+        _ => None,
+    }
+}
+
+fn fresh_decorator_id() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1_000_000);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+fn decorator_path(path: &[String], span: Span) -> Expr {
+    let mut expression = Expr::Var(path[0].clone(), span);
+    for name in &path[1..] {
+        expression = Expr::Member {
+            object: Box::new(expression),
+            name: name.clone(),
+            span,
+        };
+    }
+    expression
+}
+
+fn make_call(callee: Expr, args: Vec<CallArg>, span: Span) -> Expr {
+    Expr::Call {
+        callee: Box::new(callee),
+        args,
+        type_args: Vec::new(),
+        optional: false,
+        span,
+    }
+}
+
+fn apply_decorator(decorator: &crate::ast::Decorator, value: Expr) -> Expr {
+    let mut factory = decorator_path(&decorator.path, decorator.span);
+    if !decorator.args.is_empty() {
+        factory = make_call(factory, decorator.args.clone(), decorator.span);
+    }
+    make_call(factory, vec![CallArg::Value(value)], decorator.span)
+}
+
+fn decorate_function(function: &mut Function, returns_value: bool) -> Result<(), Error> {
+    if function.decorators.is_empty() {
+        return Ok(());
+    }
+    if function.external {
+        return Err(Error::new(
+            function.span,
+            "decorators cannot be applied to extern functions",
+        ));
+    }
+    let body = function
+        .body
+        .clone()
+        .ok_or_else(|| Error::new(function.span, "decorated function needs a body"))?;
+    let mut wrapper_params = Vec::new();
+    let mut forward = Vec::new();
+    for (index, param) in function.params.iter().enumerate() {
+        if param.rest {
+            return Err(Error::new(
+                param.span,
+                "decorators on functions with rest parameters are not supported",
+            ));
+        }
+        let name = param
+            .pattern
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| format!("__decorated_arg{index}"));
+        wrapper_params.push(Param {
+            pattern: Pattern::Name(name.clone(), param.span),
+            ty: param.ty.clone(),
+            default: param.default.clone(),
+            rest: false,
+            span: param.span,
+        });
+        forward.push(CallArg::Value(Expr::Var(name, param.span)));
+    }
+    let implementation = Expr::Closure {
+        id: fresh_decorator_id(),
+        params: function.params.clone(),
+        ret: function.ret.clone(),
+        body,
+        is_async: function.is_async,
+        dynamic_this: false,
+        this_ty: None,
+        span: function.span,
+    };
+    let mut value = implementation;
+    for decorator in function.decorators.iter().rev() {
+        value = apply_decorator(decorator, value);
+    }
+    let decorated = "__juno_decorated".to_string();
+    let mut statements = vec![Stmt::Let {
+        pattern: Pattern::Name(decorated.clone(), function.span),
+        mutable: false,
+        ty: None,
+        value,
+        span: function.span,
+    }];
+    let call = make_call(Expr::Var(decorated, function.span), forward, function.span);
+    statements.push(if returns_value {
+        Stmt::Return {
+            value: Some(call),
+            span: function.span,
+        }
+    } else {
+        Stmt::Expr(call)
+    });
+    function.params = wrapper_params;
+    function.body = Some(Block {
+        statements,
+        span: function.span,
+    });
+    function.decorators.clear();
+    Ok(())
+}
+
+fn decorate_class(class: &mut ClassDecl) -> Result<(), Error> {
+    let decorators = std::mem::take(&mut class.decorators);
+    if decorators.is_empty() {
+        return Ok(());
+    }
+    let mut statements = Vec::new();
+    for decorator in &decorators {
+        let mut factory = decorator_path(&decorator.path, decorator.span);
+        if !decorator.args.is_empty() {
+            factory = make_call(factory, decorator.args.clone(), decorator.span);
+        }
+        let call = make_call(
+            factory,
+            vec![CallArg::Value(Expr::Var(
+                "this".to_string(),
+                decorator.span,
+            ))],
+            decorator.span,
+        );
+        statements.push(Stmt::Expr(call));
+    }
+    if let Some(constructor) = &mut class.constructor {
+        if let Some(body) = &mut constructor.body {
+            statements.append(&mut body.statements);
+            body.statements = statements;
+        } else {
+            return Err(Error::new(
+                class.span,
+                "decorated class needs a constructor body",
+            ));
+        }
+    } else {
+        class.constructor = Some(Function {
+            name: "constructor".to_string(),
+            type_params: Vec::new(),
+            params: Vec::new(),
+            ret: Ty::Unit,
+            body: Some(Block {
+                statements,
+                span: class.span,
+            }),
+            exported: false,
+            external: false,
+            is_async: false,
+            decorators: Vec::new(),
+            span: class.span,
+        });
+    }
+    Ok(())
+}
+
+fn apply_decorators(program: &mut Program) -> Result<(), Error> {
+    for function in &mut program.functions {
+        decorate_function(function, true)?;
+    }
+    for class in &mut program.classes {
+        decorate_class(class)?;
+        if let Some(constructor) = &mut class.constructor {
+            decorate_function(constructor, false)?;
+        }
+        for method in &mut class.methods {
+            decorate_function(method, true)?;
+        }
+    }
+    Ok(())
 }

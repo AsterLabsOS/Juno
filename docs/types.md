@@ -180,8 +180,8 @@ type StringPair = Pair<string>;
 ```
 
 Aliases can be generic. Type aliases cannot be recursive. Generic functions and
-classes are currently erased to `any` at runtime; type aliases with concrete
-arguments are substituted.
+classes are monomorphised for concrete type arguments; type aliases with
+concrete arguments are substituted.
 
 ## Assignability summary
 

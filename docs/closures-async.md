@@ -26,7 +26,28 @@ const run = (): void => {
 };
 ```
 
-An expression body is an implicit return.
+An expression body is an implicit return. Arrow functions keep the enclosing
+`this`.
+
+## Function expressions
+
+A non-arrow `function` expression has dynamic `this`. When it is stored in an
+object field and called as a method, the receiver becomes `this`:
+
+```juno
+const counter = {
+  value: 1,
+  add: function (this: { value: number }, by: number): number {
+    this.value = this.value + by;
+    return this.value;
+  }
+};
+
+const result = counter.add(2);
+```
+
+The optional `this: T` parameter gives `this` a static type. Calling
+`function (this: T, ...)` through a plain variable passes `undefined` as `this`.
 
 ## Captures
 

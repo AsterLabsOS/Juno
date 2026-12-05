@@ -98,6 +98,7 @@ pub enum TokenKind {
     Pipe,
     Caret,
     Tilde,
+    At,
     Shl,
     Shr,
     ShrU,
@@ -185,6 +186,7 @@ impl<'a> Lexer<'a> {
                 ';' => self.single(TokenKind::Semi),
                 ':' => self.single(TokenKind::Colon),
                 '~' => self.single(TokenKind::Tilde),
+                '@' => self.single(TokenKind::At),
                 '.' => {
                     self.bump();
                     if self.peek() == Some('.') && self.peek_next() == Some('.') {

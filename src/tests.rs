@@ -1131,6 +1131,146 @@ fn compiles_jsx_function_components() {
     );
 }
 
+#[test]
+fn compiles_decorated_functions_and_classes() {
+    let source = "
+        function wrap<T>(value: T): T { return value; }
+
+        @wrap
+        function add(a: number, b: number): number { return a + b; }
+
+        @wrap
+        class Counter {
+            value: number;
+            @wrap
+            constructor(value: number) { this.value = value; }
+            @wrap
+            bump(): number { return this.value + 1; }
+        }
+
+        export function main(): number {
+            const counter = new Counter(add(1, 2));
+            return counter.bump();
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_operator_overloads() {
+    let source = "
+        class Vec {
+            x: number;
+            constructor(x: number) { this.x = x; }
+            operator +(other: Vec): Vec { return new Vec(this.x + other.x); }
+            operator -(other: Vec): Vec { return new Vec(this.x - other.x); }
+            operator ==(other: Vec): boolean { return this.x == other.x; }
+            operator -(): Vec { return new Vec(0 - this.x); }
+        }
+
+        export function main(): number {
+            const a = new Vec(3);
+            const b = new Vec(2);
+            const sum = a + b;
+            const difference = sum - b;
+            const negated = -difference;
+            if (a == b) { return 0; }
+            return negated.x;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn monomorphizes_generic_functions_and_classes() {
+    let source = "
+        function identity<T>(value: T): T { return value; }
+
+        function apply<T>(value: T, callback: (T) => T): T {
+            return callback(value);
+        }
+
+        function double(value: number): number { return value * 2; }
+
+        function addSame<T>(left: T, right: T): T { return left + right; }
+
+        class Box<T> {
+            value: T;
+            constructor(value: T) { this.value = value; }
+            get(): T { return this.value; }
+        }
+
+        export function main(): number {
+            const number = identity(5);
+            const doubled = apply(number, double);
+            const summed = addSame(2, 3);
+            const box = new Box<number>(doubled + summed - 5);
+            return box.get();
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_dynamic_this_for_function_expressions() {
+    let source = "
+        export function main(): number {
+            const counter = {
+                value: 1,
+                add: function(this: { value: number }, by: number): number {
+                    this.value = this.value + by;
+                    return this.value;
+                }
+            };
+            return counter.add(2);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_aliases_of_rest_functions() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-rest-alias-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        src.join("util.juno"),
+        "export function sum(base: number = 0, ...values: number[]): number { let total = base; for (const value of values) { total += value; } return total; }",
+    )
+    .expect("util");
+    std::fs::write(
+        src.join("main.juno"),
+        "import { sum as total } from \"./util.juno\";\nexport function main(): number { return total(1, 2, 3); }",
+    )
+    .expect("main");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 fn unique() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

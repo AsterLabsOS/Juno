@@ -5,19 +5,30 @@ items are listed explicitly so nothing is implied that the compiler does not do.
 
 ## Still deferred
 
-- Decorators.
-- Operator overloading.
-- Generic function and class monomorphization. Generic functions and classes are
-  erased to `any` at runtime. Generic type aliases, conditional types, and mapped
-  types with concrete arguments are evaluated.
-- Functions with rest parameters cannot be re-exported under another name yet.
-- Dynamic `this` rebinding for non-arrow `function` expressions. Non-arrow
-  function values use lexical `this`, like arrows.
+- Decorators on functions with rest parameters. Move the rest array explicitly
+  or use a wrapper without a rest parameter.
+- Decorators on class fields are rejected; decorate methods, constructors, or
+  the class itself.
+- A generic function cannot be exported directly. Export a concrete wrapper.
 - Async cancellation and structured-concurrency policy are defined by the VM;
   the compiler emits spawn/await operations.
 
 ## Implemented but deliberately simple
 
+- Generic functions are monomorphised at call sites. Type arguments are inferred
+  from argument expressions or written explicitly as `fn<T>(...)`. An
+  uninferable parameter falls back to `any`.
+- Generic classes are monomorphised for `new Box<T>(...)` and `Box<T>`
+  annotations. A generic class name used without type arguments is not a value.
+- Function and method decorators wrap the closure built from the body per call.
+  Class decorators receive the instance once per construction. This is simpler
+  than TypeScript class-definition decorators and avoids module-level state.
+- Non-arrow function expressions use dynamic `this`. Add a typed `this`
+  parameter (`function (this: T, ...)`) to make field access statically typed.
+  Arrow functions keep lexical `this`.
+- Operators can be overloaded on classes with `operator +`, `operator ==`,
+  `operator -` (unary and binary), `operator !`, `operator ~`, and the other
+  binary operators. Index and assignment operators are not overloadable.
 - `namespace` declarations merge their declarations into the program. Access is
   supported for `Namespace.function(...)` calls; namespace-scoped types and
   classes share the program's name space.

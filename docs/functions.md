@@ -90,11 +90,69 @@ function identity<T>(value: T): T {
 function first<T>(values: T[]): T {
   return values[0];
 }
+
+const number = identity(5);
+const text = identity<string>("hello");
 ```
 
-Generic type parameters are currently erased to `any` at runtime. Type aliases
-with concrete arguments are substituted; generic operations that require a
-concrete representation should be written with a non-generic helper.
+Generic functions are monomorphised. The compiler creates a concrete function
+for each distinct set of type arguments. Type arguments are inferred from the
+call arguments when they are not written explicitly:
+
+```juno
+const number = identity(5);          // identity<number>
+const text = identity<string>("x");  // explicit
+```
+
+If a type parameter cannot be inferred it falls back to `any`. A generic
+function cannot be exported directly; export a concrete wrapper.
+
+## Decorators
+
+A decorator wraps a function value. Apply `@name` or `@name(args)` before a
+function, method, class, or constructor.
+
+```juno
+function logged<T>(fn: T): T {
+  return fn;
+}
+
+@logged
+function add(a: number, b: number): number {
+  return a + b;
+}
+```
+
+For functions and methods the decorator is applied to a closure built from the
+function body each time the function is called. Multiple decorators compose from
+the bottom up. This is intentionally simpler than TypeScript's class-definition
+decorators and works without module-level mutable state:
+
+```juno
+@logged
+@trace("math")
+function scale(value: number): number {
+  return value * 2;
+}
+```
+
+A class decorator receives the instance (`this`) once per construction and may
+mutate it. A constructor decorator wraps the constructor and ignores the
+decorator's return value.
+
+`this` may be named in a non-arrow function expression to give it a static type:
+
+```juno
+const counter = {
+  value: 1,
+  add: function (this: { value: number }, by: number): number {
+    this.value += by;
+    return this.value;
+  }
+};
+```
+
+Decorators on functions with rest parameters are rejected.
 
 ## Function values
 

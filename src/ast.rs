@@ -65,6 +65,7 @@ pub enum Ty {
     Function {
         params: Vec<Ty>,
         ret: Box<Ty>,
+        dynamic_this: bool,
     },
     Conditional {
         check: Box<Ty>,
@@ -135,7 +136,7 @@ impl Ty {
             Self::Array(element) => format!("{}[]", element.name()),
             Self::Intersection(parts) => parts.iter().map(Ty::name).collect::<Vec<_>>().join(" & "),
             Self::Union(parts) => parts.iter().map(Ty::name).collect::<Vec<_>>().join(" | "),
-            Self::Function { params, ret } => {
+            Self::Function { params, ret, .. } => {
                 let params = params.iter().map(Ty::name).collect::<Vec<_>>().join(", ");
                 format!("({params}) => {}", ret.name())
             }
@@ -242,6 +243,13 @@ pub struct TypeAlias {
 }
 
 #[derive(Clone, Debug)]
+pub struct Decorator {
+    pub path: Vec<String>,
+    pub args: Vec<CallArg>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
     pub type_params: Vec<String>,
@@ -251,6 +259,7 @@ pub struct Function {
     pub exported: bool,
     pub external: bool,
     pub is_async: bool,
+    pub decorators: Vec<Decorator>,
     pub span: Span,
 }
 
@@ -302,6 +311,7 @@ pub struct ClassDecl {
     pub fields: Vec<ClassField>,
     pub constructor: Option<Function>,
     pub methods: Vec<Function>,
+    pub decorators: Vec<Decorator>,
     pub span: Span,
 }
 
@@ -474,6 +484,7 @@ pub enum Expr {
     Call {
         callee: Box<Expr>,
         args: Vec<CallArg>,
+        type_args: Vec<Ty>,
         optional: bool,
         span: Span,
     },
@@ -499,6 +510,8 @@ pub enum Expr {
         ret: Ty,
         body: Block,
         is_async: bool,
+        dynamic_this: bool,
+        this_ty: Option<Ty>,
         span: Span,
     },
     Await {

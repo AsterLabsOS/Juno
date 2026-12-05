@@ -133,14 +133,14 @@ fn visit_module(
             if name.local != name.imported {
                 if let Some(function) = function {
                     if function.params.iter().any(|param| param.rest) {
-                        return Err(Error::new(
-                            name.span,
-                            "cannot alias a function with rest parameters yet",
-                        ));
+                        program
+                            .functions
+                            .push(clone_function_as(&name.local, function, name.span));
+                    } else {
+                        program
+                            .functions
+                            .push(alias_wrapper(&name.local, function, name.span));
                     }
-                    program
-                        .functions
-                        .push(alias_wrapper(&name.local, function, name.span));
                 } else {
                     return Err(Error::new(
                         name.span,
@@ -188,6 +188,21 @@ fn resolve_module(importer: &Path, module: &str) -> PathBuf {
     path
 }
 
+fn clone_function_as(local: &str, imported: &Function, span: Span) -> Function {
+    Function {
+        name: local.to_string(),
+        type_params: imported.type_params.clone(),
+        params: imported.params.clone(),
+        ret: imported.ret.clone(),
+        body: imported.body.clone(),
+        exported: false,
+        external: false,
+        is_async: imported.is_async,
+        decorators: imported.decorators.clone(),
+        span,
+    }
+}
+
 fn alias_wrapper(local: &str, imported: &Function, span: Span) -> Function {
     let mut wrapper_params = Vec::new();
     let mut args = Vec::new();
@@ -208,6 +223,7 @@ fn alias_wrapper(local: &str, imported: &Function, span: Span) -> Function {
     let call = Expr::Call {
         callee: Box::new(Expr::Var(imported.name.clone(), span)),
         args,
+        type_args: Vec::new(),
         optional: false,
         span,
     };
@@ -234,6 +250,7 @@ fn alias_wrapper(local: &str, imported: &Function, span: Span) -> Function {
         exported: false,
         external: false,
         is_async: imported.is_async,
+        decorators: imported.decorators.clone(),
         span,
     }
 }

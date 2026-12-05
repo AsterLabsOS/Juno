@@ -6,7 +6,7 @@
 //! factory during parsing.
 
 use crate::ast::{
-    ArrayEntry, BinaryOp, Block, CallArg, CatchClause, ClassDecl, ClassField, EnumDecl,
+    ArrayEntry, BinaryOp, Block, CallArg, CatchClause, ClassDecl, ClassField, Decorator, EnumDecl,
     EnumVariant, Expr, Field, Function, Import, ImportName, ObjectEntry, Param, Pattern, Program,
     Span, Stmt, SwitchCase, TemplatePart, Ty, TypeAlias, UnaryOp, UpdateOp,
 };
@@ -117,6 +117,31 @@ impl<'a> Parser<'a> {
             if self.eat(&TokenKind::Import) {
                 self.index -= 1;
                 program.imports.push(self.import()?);
+            } else if self.eat(&TokenKind::At) {
+                self.index -= 1;
+                let decorators = self.decorators()?;
+                if matches!(self.peek(), TokenKind::Class) {
+                    self.eat(&TokenKind::Export);
+                    let mut class = self.class_decl()?;
+                    class.decorators = decorators;
+                    program.classes.push(class);
+                } else if matches!(
+                    self.peek(),
+                    TokenKind::Export
+                        | TokenKind::Extern
+                        | TokenKind::Async
+                        | TokenKind::Function
+                        | TokenKind::Fn
+                ) {
+                    let mut function = self.function()?;
+                    function.decorators = decorators;
+                    program.functions.push(function);
+                } else {
+                    return Err(Error::new(
+                        self.span(),
+                        "decorators only apply to functions and classes",
+                    ));
+                }
             } else if self.eat(&TokenKind::Type) {
                 self.index -= 1;
                 program.types.push(self.type_alias()?);
@@ -140,7 +165,19 @@ impl<'a> Parser<'a> {
                 let _ = span;
             } else if self.eat(&TokenKind::Export) {
                 self.index -= 1;
-                if matches!(self.peek_at(1), TokenKind::Class) {
+                if matches!(self.peek_at(1), TokenKind::At) {
+                    self.advance();
+                    let decorators = self.decorators()?;
+                    if matches!(self.peek(), TokenKind::Class) {
+                        let mut class = self.class_decl()?;
+                        class.decorators = decorators;
+                        program.classes.push(class);
+                    } else {
+                        let mut function = self.function()?;
+                        function.decorators = decorators;
+                        program.functions.push(function);
+                    }
+                } else if matches!(self.peek_at(1), TokenKind::Class) {
                     self.advance();
                     program.classes.push(self.class_decl()?);
                 } else if matches!(self.peek_at(1), TokenKind::Enum) {
@@ -402,6 +439,28 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn decorators(&mut self) -> Result<Vec<Decorator>, Error> {
+        let mut decorators = Vec::new();
+        while self.eat(&TokenKind::At) {
+            let span = self.tokens[self.index - 1].span;
+            let (first, _) = self.expect_ident("a decorator name")?;
+            let mut path = vec![first];
+            while self.eat(&TokenKind::Dot) {
+                let (name, _) = self.expect_ident("a decorator member name")?;
+                path.push(name);
+            }
+            let args = if self.eat(&TokenKind::LParen) {
+                let args = self.call_args()?;
+                self.expect(&TokenKind::RParen, "`)` after decorator arguments")?;
+                args
+            } else {
+                Vec::new()
+            };
+            decorators.push(Decorator { path, args, span });
+        }
+        Ok(decorators)
+    }
+
     fn class_decl(&mut self) -> Result<ClassDecl, Error> {
         let span = self.expect(&TokenKind::Class, "`class`")?;
         let (name, _) = self.expect_ident("a class name")?;
@@ -426,6 +485,30 @@ impl<'a> Parser<'a> {
         let mut methods = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
             let member_span = self.span();
+            let decorators = self.decorators()?;
+            if matches!(self.peek(), TokenKind::Ident(name) if name == "operator") {
+                self.advance();
+                let operator = self.operator_symbol()?;
+                let function = self.function_tail(
+                    format!("__operator_{operator}"),
+                    Vec::new(),
+                    false,
+                    false,
+                    false,
+                    member_span,
+                )?;
+                let mut function = function;
+                if function.params.is_empty() {
+                    function.name = match operator.as_str() {
+                        "sub" => "__operator_neg".to_string(),
+                        "add" => "__operator_pos".to_string(),
+                        _ => function.name,
+                    };
+                }
+                function.decorators = decorators;
+                methods.push(function);
+                continue;
+            }
             let readonly = matches!(self.peek(), TokenKind::Ident(name) if name == "readonly")
                 && matches!(self.peek_at(1), TokenKind::Ident(_));
             if readonly {
@@ -443,12 +526,20 @@ impl<'a> Parser<'a> {
                     is_async,
                     member_span,
                 )?;
+                let mut function = function;
+                function.decorators = decorators;
                 if member_name == "constructor" {
                     constructor = Some(function);
                 } else {
                     methods.push(function);
                 }
             } else {
+                if !decorators.is_empty() {
+                    return Err(Error::new(
+                        member_span,
+                        "decorators on class fields are not supported",
+                    ));
+                }
                 let ty = if self.eat(&TokenKind::Colon) {
                     self.type_expr()?
                 } else {
@@ -479,8 +570,42 @@ impl<'a> Parser<'a> {
             fields,
             constructor,
             methods,
+            decorators: Vec::new(),
             span,
         })
+    }
+
+    fn operator_symbol(&mut self) -> Result<String, Error> {
+        let (symbol, token) = match self.peek().clone() {
+            TokenKind::Plus => ("add", TokenKind::Plus),
+            TokenKind::Minus => ("sub", TokenKind::Minus),
+            TokenKind::Star => ("mul", TokenKind::Star),
+            TokenKind::Slash => ("div", TokenKind::Slash),
+            TokenKind::Percent => ("rem", TokenKind::Percent),
+            TokenKind::StarStar => ("pow", TokenKind::StarStar),
+            TokenKind::EqEq => ("eq", TokenKind::EqEq),
+            TokenKind::Ne => ("ne", TokenKind::Ne),
+            TokenKind::Lt => ("lt", TokenKind::Lt),
+            TokenKind::Le => ("le", TokenKind::Le),
+            TokenKind::Gt => ("gt", TokenKind::Gt),
+            TokenKind::Ge => ("ge", TokenKind::Ge),
+            TokenKind::Amp => ("and", TokenKind::Amp),
+            TokenKind::Pipe => ("or", TokenKind::Pipe),
+            TokenKind::Caret => ("xor", TokenKind::Caret),
+            TokenKind::Shl => ("shl", TokenKind::Shl),
+            TokenKind::Shr => ("shr", TokenKind::Shr),
+            TokenKind::ShrU => ("shru", TokenKind::ShrU),
+            TokenKind::Bang => ("not", TokenKind::Bang),
+            TokenKind::Tilde => ("bitnot", TokenKind::Tilde),
+            _ => {
+                return Err(Error::new(
+                    self.span(),
+                    "expected an overloadable operator symbol",
+                ));
+            }
+        };
+        self.expect(&token, "an operator symbol")?;
+        Ok(symbol.to_string())
     }
 
     fn function(&mut self) -> Result<Function, Error> {
@@ -534,6 +659,7 @@ impl<'a> Parser<'a> {
             exported,
             external,
             is_async,
+            decorators: Vec::new(),
             span,
         })
     }
@@ -768,6 +894,7 @@ impl<'a> Parser<'a> {
                 Ty::Function {
                     params: inner,
                     ret: Box::new(ret),
+                    dynamic_this: false,
                 }
             } else if inner.len() == 1 {
                 inner.pop().expect("one type")
@@ -1661,6 +1788,16 @@ impl<'a> Parser<'a> {
     fn postfix(&mut self) -> Result<Expr, Error> {
         let mut expression = self.primary()?;
         loop {
+            if matches!(self.peek(), TokenKind::Lt)
+                && matches!(
+                    expression,
+                    Expr::Var(..) | Expr::Member { .. } | Expr::OptionalMember { .. }
+                )
+                && let Some(call) = self.try_generic_call(&expression)?
+            {
+                expression = call;
+                continue;
+            }
             if self.eat(&TokenKind::Dot) {
                 let (name, _) = self.expect_ident("a property name")?;
                 let span = expression.span();
@@ -1685,6 +1822,7 @@ impl<'a> Parser<'a> {
                     expression = Expr::Call {
                         callee: Box::new(expression),
                         args,
+                        type_args: Vec::new(),
                         optional: true,
                         span,
                     };
@@ -1731,6 +1869,7 @@ impl<'a> Parser<'a> {
                 expression = Expr::Call {
                     callee: Box::new(expression),
                     args,
+                    type_args: Vec::new(),
                     optional,
                     span,
                 };
@@ -1775,6 +1914,7 @@ impl<'a> Parser<'a> {
                 expression = Expr::Call {
                     callee: Box::new(expression),
                     args,
+                    type_args: Vec::new(),
                     optional: false,
                     span,
                 };
@@ -1783,6 +1923,42 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expression)
+    }
+
+    fn try_generic_call(&mut self, callee: &Expr) -> Result<Option<Expr>, Error> {
+        let saved = self.index;
+        self.advance();
+        let mut type_args = Vec::new();
+        let parsed = (|| -> Result<(), Error> {
+            if !matches!(self.peek(), TokenKind::Gt) {
+                loop {
+                    type_args.push(self.type_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if matches!(self.peek(), TokenKind::Gt) {
+                        break;
+                    }
+                }
+            }
+            self.expect_type_gt("`>` after type arguments")?;
+            Ok(())
+        })();
+        if parsed.is_err() || !matches!(self.peek(), TokenKind::LParen) {
+            self.index = saved;
+            return Ok(None);
+        }
+        let span = callee.span();
+        self.advance();
+        let args = self.call_args()?;
+        self.expect(&TokenKind::RParen, "`)` after arguments")?;
+        Ok(Some(Expr::Call {
+            callee: Box::new(callee.clone()),
+            args,
+            type_args,
+            optional: false,
+            span,
+        }))
     }
 
     fn call_args(&mut self) -> Result<Vec<CallArg>, Error> {
@@ -1986,9 +2162,13 @@ impl<'a> Parser<'a> {
         let span = self.span();
         self.eat(&TokenKind::Function);
         self.eat(&TokenKind::Fn);
-        let (_, _) = self.expect_ident("an optional function name")?;
+        if matches!(self.peek(), TokenKind::Ident(_))
+            && matches!(self.peek_at(1), TokenKind::LParen)
+        {
+            self.advance();
+        }
         self.expect(&TokenKind::LParen, "`(` after `function`")?;
-        let params = self.params()?;
+        let (this_ty, params) = self.params_with_this()?;
         self.expect(&TokenKind::RParen, "`)` after parameters")?;
         let ret = if self.eat(&TokenKind::Colon) || self.eat(&TokenKind::ThinArrow) {
             self.type_expr()?
@@ -2002,8 +2182,22 @@ impl<'a> Parser<'a> {
             ret,
             body,
             is_async: false,
+            dynamic_this: true,
+            this_ty,
             span,
         })
+    }
+
+    fn params_with_this(&mut self) -> Result<(Option<Ty>, Vec<Param>), Error> {
+        let mut this_ty = None;
+        if matches!(self.peek(), TokenKind::This) && matches!(self.peek_at(1), TokenKind::Colon) {
+            self.advance();
+            self.advance();
+            this_ty = Some(self.type_expr()?);
+            self.eat(&TokenKind::Comma);
+        }
+        let params = self.params()?;
+        Ok((this_ty, params))
     }
 
     fn is_async_arrow(&self) -> bool {
@@ -2106,6 +2300,8 @@ impl<'a> Parser<'a> {
             ret,
             body,
             is_async,
+            dynamic_this: false,
+            this_ty: None,
             span,
         })
     }
@@ -2311,6 +2507,7 @@ impl<'a> Parser<'a> {
         Expr::Call {
             callee: Box::new(path_expr(path, span)),
             args,
+            type_args: Vec::new(),
             optional: false,
             span,
         }

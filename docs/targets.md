@@ -118,6 +118,11 @@ A closure object stores a function index and an environment array. `CallClosure`
 passes the environment as the function's first argument; the user arguments
 follow. `rd` receives the result.
 
+A non-arrow function expression with dynamic `this` has a hidden `this`
+parameter after the environment parameter. At the call site the receiver is
+placed in register `0` before the user arguments, so the callee sees
+`env, this, ...args`. Calling the value without a receiver passes `Unit`.
+
 ### Async and exceptions
 
 | Opcode | Semantics |

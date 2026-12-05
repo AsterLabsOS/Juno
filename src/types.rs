@@ -13,6 +13,7 @@
 
 use crate::ast::{ClassDecl, EnumDecl, Field, Pattern, Program, Span, Ty, TypeAlias};
 use crate::error::Error;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default)]
@@ -21,6 +22,9 @@ pub struct TypeTable {
     /// Class instance types are registered as structural objects.
     classes: BTreeMap<String, ClassDecl>,
     class_fields: BTreeMap<String, Vec<Field>>,
+    /// Fields for `Class<...>` specialisations, computed on demand.
+    specialized_classes: RefCell<BTreeMap<String, Vec<Field>>>,
+    specialized_meta: RefCell<BTreeMap<String, (String, Vec<Ty>)>>,
     enums: BTreeMap<String, EnumDecl>,
     enum_fields: BTreeMap<String, Vec<Field>>,
 }
@@ -93,6 +97,8 @@ impl TypeTable {
             aliases,
             classes,
             class_fields,
+            specialized_classes: RefCell::new(BTreeMap::new()),
+            specialized_meta: RefCell::new(BTreeMap::new()),
             enums,
             enum_fields,
         })
@@ -106,8 +112,84 @@ impl TypeTable {
         self.classes.get(name)
     }
 
-    pub fn class_fields(&self, name: &str) -> Option<&Vec<Field>> {
-        self.class_fields.get(name)
+    pub fn class_fields(&self, name: &str) -> Option<Vec<Field>> {
+        if let Some(fields) = self.class_fields.get(name) {
+            return Some(fields.clone());
+        }
+        self.specialized_classes.borrow().get(name).cloned()
+    }
+
+    /// Register a concrete instantiation of a generic class and return its
+    /// runtime class type.
+    pub fn specialize_class(&self, name: &str, args: &[Ty]) -> Result<Ty, Error> {
+        let Some(class) = self.classes.get(name) else {
+            return Err(Error::plain(format!("unknown class '{name}'")));
+        };
+        if class.type_params.len() != args.len() {
+            return Err(Error::new(
+                class.span,
+                format!(
+                    "generic class '{}' needs {} type arguments, got {}",
+                    name,
+                    class.type_params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        let mangled = class_type_name(name, args);
+        self.register_class_specialization(name, args, &mangled)?;
+        Ok(Ty::Class(mangled))
+    }
+
+    fn register_class_specialization(
+        &self,
+        name: &str,
+        args: &[Ty],
+        mangled: &str,
+    ) -> Result<(), Error> {
+        if self.specialized_classes.borrow().contains_key(mangled) {
+            return Ok(());
+        }
+        let mut seen = Vec::new();
+        let raw = merge_class_fields(&self.classes, name, &mut seen)?;
+        let mut env = BTreeMap::new();
+        if let Some(class) = self.classes.get(name) {
+            if class.type_params.len() != args.len() {
+                return Err(Error::new(
+                    class.span,
+                    format!(
+                        "generic class '{}' needs {} type arguments, got {}",
+                        name,
+                        class.type_params.len(),
+                        args.len()
+                    ),
+                ));
+            }
+            for (param, arg) in class.type_params.iter().zip(args) {
+                env.insert(param.clone(), arg.clone());
+            }
+        }
+        let mut fields = Vec::with_capacity(raw.len());
+        for field in raw {
+            fields.push(Field {
+                name: field.name,
+                ty: self.resolve_with(&field.ty, &env)?,
+                optional: field.optional,
+                readonly: field.readonly,
+                span: field.span,
+            });
+        }
+        self.specialized_classes
+            .borrow_mut()
+            .insert(mangled.to_string(), fields);
+        self.specialized_meta
+            .borrow_mut()
+            .insert(mangled.to_string(), (name.to_string(), args.to_vec()));
+        Ok(())
+    }
+
+    pub fn class_specialization(&self, name: &str) -> Option<(String, Vec<Ty>)> {
+        self.specialized_meta.borrow().get(name).cloned()
     }
 
     pub fn enums(&self) -> impl Iterator<Item = &EnumDecl> {
@@ -203,6 +285,11 @@ impl TypeTable {
                         });
                     }
                     _ => {}
+                }
+                if self.classes.contains_key(name) {
+                    let mangled = class_type_name(name, &args);
+                    self.register_class_specialization(name, &args, &mangled)?;
+                    return Ok(Ty::Class(mangled));
                 }
                 let Some(alias) = self.aliases.get(name) else {
                     return Err(Error::plain(format!("unknown generic type '{name}'")));
@@ -324,12 +411,17 @@ impl TypeTable {
                     Ok(Ty::Union(resolved))
                 }
             }
-            Ty::Function { params, ret } => Ok(Ty::Function {
+            Ty::Function {
+                params,
+                ret,
+                dynamic_this,
+            } => Ok(Ty::Function {
                 params: params
                     .iter()
                     .map(|param| self.resolve_inner(param, env, seen))
                     .collect::<Result<Vec<_>, _>>()?,
                 ret: Box::new(self.resolve_inner(ret, env, seen)?),
+                dynamic_this: *dynamic_this,
             }),
             Ty::Conditional {
                 check,
@@ -393,8 +485,7 @@ impl TypeTable {
                 .find(|(_, field)| field.name == name)
                 .map(|(index, field)| (index, field.ty.clone())),
             Ty::Class(class_name) => self
-                .class_fields
-                .get(class_name)?
+                .class_fields(class_name)?
                 .iter()
                 .enumerate()
                 .find(|(_, field)| field.name == name)
@@ -443,7 +534,7 @@ impl TypeTable {
                 .iter()
                 .find(|field| field.name == name)
                 .map(|field| field.optional),
-            Ty::Class(class_name) => self.class_fields.get(class_name).map(|fields| {
+            Ty::Class(class_name) => self.class_fields(class_name).map(|fields| {
                 fields
                     .iter()
                     .find(|field| field.name == name)
@@ -473,8 +564,7 @@ impl TypeTable {
         match ty {
             Ty::Object(fields) => fields.iter().map(|field| field.name.clone()).collect(),
             Ty::Class(name) => self
-                .class_fields
-                .get(name)
+                .class_fields(name)
                 .map(|fields| fields.iter().map(|field| field.name.clone()).collect())
                 .unwrap_or_default(),
             Ty::Enum(name) => self
@@ -527,8 +617,7 @@ impl TypeTable {
         match (from, to) {
             (Ty::Class(class_name), Ty::Object(to)) => {
                 let from = self
-                    .class_fields
-                    .get(class_name)
+                    .class_fields(class_name)
                     .ok_or_else(|| format!("unknown class '{class_name}'"))?;
                 for expected in to {
                     let Some(actual) = from.iter().find(|field| field.name == expected.name) else {
@@ -675,6 +764,11 @@ impl TypeTable {
             }
         }
     }
+}
+
+pub fn class_type_name(name: &str, args: &[Ty]) -> String {
+    let inner = args.iter().map(Ty::name).collect::<Vec<_>>().join(",");
+    format!("{name}<{inner}>")
 }
 
 fn merge_class_fields(

@@ -39,10 +39,26 @@ Class rules:
 - A derived constructor may call `super(args)`. The base constructor body runs
   against the same `this`.
 - `implements Interface` checks that the class fields satisfy the interface.
-- Generic classes are currently erased to `any` at runtime.
+- Generic classes are monomorphised for concrete type arguments.
 
 Field access and method calls use the class's canonical field layout. A method
 call compiles to a direct call with the receiver as the hidden first argument.
+
+## Generic classes
+
+```juno
+class Cell<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+  get(): T { return this.value; }
+}
+
+const cell = new Cell<number>(4);
+const value = cell.get();
+```
+
+Each concrete argument list produces a specialized class layout and method set.
+Type arguments can be inferred from constructor arguments when omitted.
 
 ## Enums
 
@@ -94,6 +110,37 @@ class Cell<T> {
 }
 ```
 
-Generic type aliases substitute concrete arguments. Generic function and class
-type parameters are erased to `any` at runtime. Use concrete helper functions
-when an operation needs a specific representation.
+Generic type aliases substitute concrete arguments. Generic classes are
+monomorphised when constructed with concrete type arguments.
+
+## Operator overloading
+
+```juno
+class Vec {
+  x: number;
+  constructor(x: number) { this.x = x; }
+
+  operator +(other: Vec): Vec { return new Vec(this.x + other.x); }
+  operator ==(other: Vec): boolean { return this.x == other.x; }
+  operator -(): Vec { return new Vec(0 - this.x); }
+}
+```
+
+Binary operators dispatch to the class's `operator` method when the left operand
+is that class. A zero-parameter `operator -` is unary negation. Index and
+assignment operators are not overloaded.
+
+## Decorators
+
+```juno
+function mixin<T>(value: T): T { return value; }
+
+@mixin
+class Node {
+  id: number = 0;
+}
+```
+
+Function, method, constructor, and class decorators are supported. A class
+decorator receives each new instance; a function decorator wraps the function
+value. See [Functions](functions.md#decorators).

@@ -27,26 +27,28 @@ migrate.
 - Arrays are invariant.
 - Objects are structural and have a canonical field layout.
 - `==` on objects and arrays compares references.
-- There is no prototype chain, `this` is lexical for arrows and implicit for
-  class methods.
+- There is no prototype chain. `this` is lexical for arrows, implicit for class
+  methods, and dynamic for non-arrow function expressions.
 - No automatic truthiness: conditions must be `boolean`.
 - No `undefined` coercion; use `??`, `?.`, or an explicit check.
 - No `eval`, `Function`, or dynamic `import()`.
 - No `switch` fallthrough in `match`; `switch` still falls through.
-- Template literals use the VM's string conversion; there are no tagged
-  templates.
-- Generic function and class parameters are erased to `any` at runtime.
+- Tagged template literals receive a strings array plus the interpolated values.
+- Generic functions and classes are monomorphised for concrete type arguments.
 - Optional chaining short-circuits nullish values; it does not call a missing
   method that is `undefined` unless the call itself is optional (`fn?.()`).
 
 ## Differences from TypeScript
 
-- No `interface`, `enum` string values, decorators, namespaces, or `implements`.
+- Decorators are supported, but function decorators wrap the body per call and
+  class decorators receive instances rather than replacing the class.
+- Namespaces flatten into the program; namespace-scoped values share one name
+  space.
 - No structural function overloads.
 - No discriminated-union narrowing engine beyond union assignability and runtime
   checks.
-- No `readonly`, `keyof`, conditional types, mapped types, or template literal
-  types.
+- Conditional, mapped, and template-literal types are evaluated; template-literal
+  types with interpolation behave as `string`.
 - Classes are nominal instance types; structural object types remain separate.
 
 ## Package compatibility

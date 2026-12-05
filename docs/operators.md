@@ -128,6 +128,29 @@ a--;
 Postfix returns the old value; prefix returns the new value. The target must be a
 mutable variable, field, array element, or map entry with a numeric type.
 
+## Operator overloading
+
+Classes can define `operator` methods:
+
+```juno
+class Vec {
+  x: number;
+  constructor(x: number) { this.x = x; }
+
+  operator +(other: Vec): Vec { return new Vec(this.x + other.x); }
+  operator -(other: Vec): Vec { return new Vec(this.x - other.x); }
+  operator ==(other: Vec): boolean { return this.x == other.x; }
+  operator -(): Vec { return new Vec(0 - this.x); }
+}
+```
+
+- Binary `+ - * / % ** & | ^ << >> >>> == != < <= > >=` dispatch to the matching
+  `operator` method when the left operand is a class value.
+- `operator !`, `operator ~`, and zero-parameter `operator -` define unary
+  operators.
+- The method receives the right operand as its only parameter.
+- Index and assignment operators are not overloaded.
+
 ## Precedence
 
 From lowest to highest:
