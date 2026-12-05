@@ -1574,3 +1574,17 @@ fn resolves_aster_library_modules() {
     Package::parse(&bytes).expect("package parses");
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn compiles_string_slicing() {
+    let source = "
+        export function main(): number {
+            const text: string = \"aster\";
+            const trimmed: string = text.substring(0, text.length - 1);
+            return trimmed.length;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(module.export("main").is_some());
+}

@@ -146,6 +146,11 @@ enum CallTarget {
         method: String,
         args: Vec<CallArg>,
     },
+    StringMethod {
+        object: Expr,
+        method: String,
+        args: Vec<CallArg>,
+    },
     EnumConstruct {
         enum_name: String,
         variant: String,
@@ -3412,6 +3417,11 @@ impl<'a> FnCompiler<'a> {
                 method,
                 args,
             } => self.async_method(object, &method, &args, span),
+            CallTarget::StringMethod {
+                object,
+                method,
+                args,
+            } => self.string_method(object, &method, &args, span),
             CallTarget::EnumConstruct {
                 enum_name,
                 variant,
@@ -3626,6 +3636,16 @@ impl<'a> FnCompiler<'a> {
                 if matches!(object_ty, Ty::Applied { ref name, .. } if name == "Task" || name == "Promise")
                 {
                     return Ok(CallTarget::AsyncMethod {
+                        object: (**object).clone(),
+                        method: name.clone(),
+                        args: args.to_vec(),
+                    });
+                }
+                if matches!(
+                    object_ty,
+                    Ty::String | Ty::StringLiteral(_) | Ty::Template(_)
+                ) {
+                    return Ok(CallTarget::StringMethod {
                         object: (**object).clone(),
                         method: name.clone(),
                         args: args.to_vec(),
@@ -4144,6 +4164,60 @@ impl<'a> FnCompiler<'a> {
         }
         self.temps = mark + 1;
         Ok((dest, Ty::Bool))
+    }
+
+    fn string_method(
+        &mut self,
+        object: Expr,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        match method {
+            "toString" => {
+                if !args.is_empty() {
+                    return Err(Error::new(span, "string.toString takes no arguments"));
+                }
+                let (reg, _) = self.expression(&object)?;
+                Ok((reg, Ty::String))
+            }
+            "substring" | "slice" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(Error::new(
+                        span,
+                        format!("string.{method} takes a start and optional end index"),
+                    ));
+                }
+                let (object_reg, object_ty) = self.expression(&object)?;
+                if !matches!(
+                    self.resolve(&object_ty)?,
+                    Ty::String | Ty::StringLiteral(_) | Ty::Template(_)
+                ) {
+                    return Err(Error::new(span, "string method called on a non-string"));
+                }
+                let length = self.alloc_temp()?;
+                self.asm.string_len(length, object_reg);
+                let mut bounds = [0u8; 2];
+                let mut count = 0;
+                for arg in args {
+                    let CallArg::Value(value) = arg else {
+                        return Err(Error::new(span, "string methods do not take spread arguments"));
+                    };
+                    let (reg, ty) = self.expression(value)?;
+                    self.check_assign(&ty, &Ty::Int, value.span(), "string index")?;
+                    bounds[count] = self.coerce(reg, &ty, &Ty::Int)?;
+                    count += 1;
+                }
+                let start = bounds[0];
+                let end = if count == 2 { bounds[1] } else { length };
+                let dest = self.alloc_temp()?;
+                self.asm.string_slice(dest, object_reg, start, end);
+                self.temps = mark + 1;
+                Ok((dest, Ty::String))
+            }
+            other => Err(Error::new(span, format!("string has no method '{other}'"))),
+        }
     }
 
     fn map_method(

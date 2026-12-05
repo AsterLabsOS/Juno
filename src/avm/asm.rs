@@ -194,6 +194,11 @@ impl Assembler {
         self.op(Op::StringLen, dest, string, 0, 0);
     }
 
+    /// Copy the byte range `[start, end)` of `string` into `dest`.
+    pub fn string_slice(&mut self, dest: u8, string: u8, start: u8, end: u8) {
+        self.op(Op::StringSlice, dest, string, start, end);
+    }
+
     pub fn trap(&mut self, code: u16) {
         self.op(Op::Trap, 0, 0, 0, 0);
         self.imm(&code.to_le_bytes());
