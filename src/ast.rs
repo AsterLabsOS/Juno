@@ -26,6 +26,7 @@ pub struct Field {
     pub name: String,
     pub ty: Ty,
     pub optional: bool,
+    pub readonly: bool,
     pub span: Span,
 }
 
@@ -53,12 +54,29 @@ pub enum Ty {
     Generic(String),
     StringLiteral(String),
     KeyOf(Box<Ty>),
-    Applied { name: String, args: Vec<Ty> },
+    Applied {
+        name: String,
+        args: Vec<Ty>,
+    },
     Object(Vec<Field>),
     Array(Box<Ty>),
     Intersection(Vec<Ty>),
     Union(Vec<Ty>),
-    Function { params: Vec<Ty>, ret: Box<Ty> },
+    Function {
+        params: Vec<Ty>,
+        ret: Box<Ty>,
+    },
+    Conditional {
+        check: Box<Ty>,
+        extends: Box<Ty>,
+        then_ty: Box<Ty>,
+        else_ty: Box<Ty>,
+    },
+    Mapped {
+        param: String,
+        keys: Box<Ty>,
+        value: Box<Ty>,
+    },
 }
 
 impl Ty {
@@ -121,6 +139,21 @@ impl Ty {
                 let params = params.iter().map(Ty::name).collect::<Vec<_>>().join(", ");
                 format!("({params}) => {}", ret.name())
             }
+            Self::Conditional {
+                check,
+                extends,
+                then_ty,
+                else_ty,
+            } => format!(
+                "{} extends {} ? {} : {}",
+                check.name(),
+                extends.name(),
+                then_ty.name(),
+                else_ty.name()
+            ),
+            Self::Mapped { param, keys, value } => {
+                format!("{{ [{} in {}]: {} }}", param, keys.name(), value.name())
+            }
         }
     }
 
@@ -180,6 +213,7 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub classes: Vec<ClassDecl>,
     pub enums: Vec<EnumDecl>,
+    pub namespaces: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -377,6 +411,11 @@ pub enum Stmt {
         body: Block,
         catch: Option<CatchClause>,
         finally: Option<Block>,
+        span: Span,
+    },
+    With {
+        object: Expr,
+        body: Block,
         span: Span,
     },
 }

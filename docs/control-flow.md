@@ -137,6 +137,19 @@ equality, not a full pattern-matching engine.
 `break` leaves the innermost loop or switch. `continue` continues the innermost
 loop. Switch has its own break target but does not capture `continue`.
 
+## `with`
+
+```juno
+with (point) {
+  x = x + 1;
+  write(`x=${x}`);
+}
+```
+
+Inside the block, an unqualified name resolves to a field of the object when no
+lexical binding exists. `with` is intentionally limited; it does not extend into
+closures created inside the block.
+
 ## `throw` / `try` / `catch` / `finally`
 
 ```juno
@@ -149,10 +162,9 @@ try {
 }
 ```
 
-`throw value` raises a value. `catch` binds the thrown value. `finally` runs at
-the end of the normal and caught paths. A return or break that leaves a `try`
-while a `finally` is active does not currently run the finally block; keep
-cleanup in the normal control flow until that VM feature is extended.
+`throw value` raises a value. `catch` binds the thrown value. `finally` runs on
+the normal path, the caught path, and on return/break/continue that leaves the
+protected region. A `return` inside `finally` overrides the original transfer.
 
 ## Blocks
 

@@ -54,6 +54,7 @@ impl TypeTable {
                 name: "tag".to_string(),
                 ty: Ty::Int,
                 optional: false,
+                readonly: false,
                 span: enumeration.span,
             }];
             let max_payload = enumeration
@@ -81,6 +82,7 @@ impl TypeTable {
                     name: format!("p{index}"),
                     ty,
                     optional: false,
+                    readonly: false,
                     span: enumeration.span,
                 });
             }
@@ -241,6 +243,7 @@ impl TypeTable {
                         name: field.name.clone(),
                         ty: field_ty,
                         optional: field.optional,
+                        readonly: field.readonly,
                         span: field.span,
                     });
                 }
@@ -328,6 +331,51 @@ impl TypeTable {
                     .collect::<Result<Vec<_>, _>>()?,
                 ret: Box::new(self.resolve_inner(ret, env, seen)?),
             }),
+            Ty::Conditional {
+                check,
+                extends,
+                then_ty,
+                else_ty,
+            } => {
+                let check = self.resolve_inner(check, env, seen)?;
+                let extends = self.resolve_inner(extends, env, seen)?;
+                if self.assignable_resolved(&check, &extends).is_ok() {
+                    self.resolve_inner(then_ty, env, seen)
+                } else {
+                    self.resolve_inner(else_ty, env, seen)
+                }
+            }
+            Ty::Mapped { param, keys, value } => {
+                let keys = self.resolve_inner(keys, env, seen)?;
+                let key_list = match keys {
+                    Ty::Union(parts) => parts,
+                    Ty::StringLiteral(_) => vec![keys],
+                    other => {
+                        return Err(Error::plain(format!(
+                            "mapped type keys must be string literals, not {}",
+                            other.name()
+                        )));
+                    }
+                };
+                let mut fields = Vec::new();
+                for key in key_list {
+                    let Ty::StringLiteral(name) = &key else {
+                        return Err(Error::plain("mapped type keys must be string literals"));
+                    };
+                    let mut bound = env.clone();
+                    bound.insert(param.clone(), key.clone());
+                    let ty = self.resolve_inner(value, &bound, seen)?;
+                    fields.push(Field {
+                        name: name.clone(),
+                        ty,
+                        optional: false,
+                        readonly: false,
+                        span: Span::new(0, 0),
+                    });
+                }
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(Ty::Object(fields))
+            }
             primitive => Ok(primitive.clone()),
         }
     }
@@ -374,6 +422,18 @@ impl TypeTable {
                 Some((index, ty))
             }
             _ => None,
+        }
+    }
+
+    pub fn field_readonly(&self, ty: &Ty, name: &str) -> bool {
+        match ty {
+            Ty::Object(fields) => fields
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.readonly)
+                .unwrap_or(false),
+            Ty::Union(parts) => parts.iter().any(|part| self.field_readonly(part, name)),
+            _ => false,
         }
     }
 
@@ -517,6 +577,12 @@ impl TypeTable {
                 }
             }
             (Ty::KeyOf(_), _) | (_, Ty::KeyOf(_)) => Err("unresolved `keyof` type".to_string()),
+            (Ty::Conditional { .. }, _) | (_, Ty::Conditional { .. }) => {
+                Err("unresolved conditional type".to_string())
+            }
+            (Ty::Mapped { .. }, _) | (_, Ty::Mapped { .. }) => {
+                Err("unresolved mapped type".to_string())
+            }
             (Ty::Class(a), Ty::Class(b)) => {
                 if a == b {
                     Ok(())
@@ -646,6 +712,7 @@ fn merge_class_fields(
             name: field.name.clone(),
             ty: field.ty.clone(),
             optional: false,
+            readonly: field.readonly,
             span: field.span,
         });
     }

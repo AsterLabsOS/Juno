@@ -583,6 +583,87 @@ fn compiles_null_optional_chaining_and_nullish_coalescing() {
 }
 
 #[test]
+fn compiles_with_statements() {
+    let source = "
+        type Point = { x: number, y: number };
+        export function main(): number {
+            const point: Point = { x: 1, y: 2 };
+            with (point) {
+                x = x + 1;
+                return x + y;
+            }
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn finally_runs_on_return_and_break() {
+    let return_source = "
+        export function main(): number {
+            let value = 0;
+            try { return 1; } finally { value = 2; }
+        }
+    ";
+    assert!(
+        parsed_module(&compile(return_source))
+            .export("main")
+            .is_some()
+    );
+
+    let break_source = "
+        export function main(): number {
+            let value = 0;
+            outer: while (true) {
+                try { break outer; } finally { value = 5; }
+            }
+            return value;
+        }
+    ";
+    assert!(
+        parsed_module(&compile(break_source))
+            .export("main")
+            .is_some()
+    );
+}
+
+#[test]
+fn compiles_conditional_template_literal_and_mapped_types() {
+    let source = "
+        type IsString<T> = T extends string ? number : boolean;
+        type User = { id: number, name: string };
+        type Flags = { [K in keyof User]: boolean };
+        type Name = `user-${string}`;
+
+        export function main(): number {
+            const first: IsString<string> = 1;
+            const second: IsString<number> = true;
+            const flags: Flags = { id: true, name: false };
+            const name: Name = \"user-a\";
+            return first + (second ? 1 : 0) + (flags.id ? 1 : 0) + name.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_namespace_declarations() {
+    let source = "
+        namespace Math {
+            export function add(a: number, b: number): number { return a + b; }
+        }
+
+        export function main(): number {
+            return Math.add(1, 2);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
 fn compiles_super_constructor_calls() {
     let source = "
         class Base {
@@ -647,6 +728,21 @@ fn compiles_tagged_template_literals() {
     ";
     let compiled = compile(source);
     assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn rejects_assignment_to_readonly_object_fields() {
+    let source = "
+        type User = { readonly id: number };
+        export function main(): number {
+            const user: User = { id: 1 };
+            user.id = 2;
+            return user.id;
+        }
+    ";
+    let error = crate::build::compile_source(source, &load_sdk())
+        .expect_err("assignment to a readonly field must fail");
+    assert!(error.to_string().contains("readonly"), "{error}");
 }
 
 #[test]

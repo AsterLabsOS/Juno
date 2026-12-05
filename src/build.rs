@@ -53,6 +53,7 @@ fn load_program(entry: &Path, config: &ProjectConfig) -> Result<Program, Error> 
         functions: Vec::new(),
         classes: Vec::new(),
         enums: Vec::new(),
+        namespaces: Vec::new(),
     };
     let mut visited = BTreeSet::new();
     let mut parsed = BTreeMap::new();
@@ -168,6 +169,7 @@ fn visit_module(
     merged.functions.extend(program.functions);
     merged.classes.extend(program.classes);
     merged.enums.extend(program.enums);
+    merged.namespaces.extend(program.namespaces);
     Ok(())
 }
 

@@ -38,9 +38,8 @@ interface Named {
 `interface` is an object type alias. A class can declare `implements Named`; the
 compiler checks that its fields satisfy the interface.
 
-`readonly` is accepted on class fields and enforced on assignment outside the
-constructor. `readonly` on object type fields is parsed for source compatibility
-but is not enforced yet.
+`readonly` is enforced on class fields and object type fields. A class
+constructor may initialize its readonly fields.
 
 Object types are structural: any value with the required fields is assignable.
 
@@ -155,6 +154,22 @@ let mapper: Mapper = (value: number): string => {
 ```
 
 Function values are closures. See [Closures and async](closures-async.md).
+
+## Conditional, mapped, and template-literal types
+
+```juno
+type IsString<T> = T extends string ? number : boolean;
+
+type User = { id: number, name: string };
+type Flags = { [K in keyof User]: boolean };
+
+type Route = `user-${string}`;
+```
+
+- Conditional types evaluate a concrete `extends` check.
+- Mapped types expand a string-literal key union, commonly from `keyof`.
+- Template-literal types without interpolation become string-literal types;
+  interpolation is currently treated as `string`.
 
 ## Type aliases
 

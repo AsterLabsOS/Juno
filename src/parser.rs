@@ -98,63 +98,85 @@ impl<'a> Parser<'a> {
     }
 
     fn program(mut self) -> Result<Program, Error> {
-        let mut imports = Vec::new();
-        let mut types = Vec::new();
-        let mut functions = Vec::new();
-        let mut classes = Vec::new();
-        let mut enums = Vec::new();
-        while !matches!(self.peek(), TokenKind::Eof) {
+        let mut program = Program {
+            imports: Vec::new(),
+            types: Vec::new(),
+            functions: Vec::new(),
+            classes: Vec::new(),
+            enums: Vec::new(),
+            namespaces: Vec::new(),
+        };
+        self.declarations(&mut program, false)?;
+        Ok(program)
+    }
+
+    fn declarations(&mut self, program: &mut Program, nested: bool) -> Result<(), Error> {
+        while !matches!(self.peek(), TokenKind::Eof)
+            && !(nested && matches!(self.peek(), TokenKind::RBrace))
+        {
             if self.eat(&TokenKind::Import) {
                 self.index -= 1;
-                imports.push(self.import()?);
+                program.imports.push(self.import()?);
             } else if self.eat(&TokenKind::Type) {
                 self.index -= 1;
-                types.push(self.type_alias()?);
+                program.types.push(self.type_alias()?);
             } else if self.eat(&TokenKind::Interface) {
                 self.index -= 1;
-                types.push(self.interface_decl()?);
+                program.types.push(self.interface_decl()?);
             } else if self.eat(&TokenKind::Enum) {
                 self.index -= 1;
-                enums.push(self.enum_decl()?);
+                program.enums.push(self.enum_decl()?);
             } else if self.eat(&TokenKind::Class) {
                 self.index -= 1;
-                classes.push(self.class_decl()?);
+                program.classes.push(self.class_decl()?);
+            } else if self.eat(&TokenKind::Namespace) {
+                self.index -= 1;
+                let span = self.expect(&TokenKind::Namespace, "`namespace`")?;
+                let (name, _) = self.expect_ident("a namespace name")?;
+                self.expect(&TokenKind::LBrace, "`{` after a namespace name")?;
+                program.namespaces.push(name);
+                self.declarations(program, true)?;
+                self.expect(&TokenKind::RBrace, "`}` after a namespace")?;
+                let _ = span;
             } else if self.eat(&TokenKind::Export) {
                 self.index -= 1;
                 if matches!(self.peek_at(1), TokenKind::Class) {
                     self.advance();
-                    classes.push(self.class_decl()?);
+                    program.classes.push(self.class_decl()?);
                 } else if matches!(self.peek_at(1), TokenKind::Enum) {
                     self.advance();
-                    enums.push(self.enum_decl()?);
+                    program.enums.push(self.enum_decl()?);
                 } else if matches!(self.peek_at(1), TokenKind::Type) {
                     self.advance();
-                    types.push(self.type_alias()?);
+                    program.types.push(self.type_alias()?);
                 } else if matches!(self.peek_at(1), TokenKind::Interface) {
                     self.advance();
-                    types.push(self.interface_decl()?);
+                    program.types.push(self.interface_decl()?);
+                } else if matches!(self.peek_at(1), TokenKind::Namespace) {
+                    self.advance();
+                    let span = self.expect(&TokenKind::Namespace, "`namespace`")?;
+                    let (name, _) = self.expect_ident("a namespace name")?;
+                    self.expect(&TokenKind::LBrace, "`{` after a namespace name")?;
+                    program.namespaces.push(name);
+                    self.declarations(program, true)?;
+                    self.expect(&TokenKind::RBrace, "`}` after a namespace")?;
+                    let _ = span;
                 } else {
-                    functions.push(self.function()?);
+                    program.functions.push(self.function()?);
                 }
             } else if matches!(
                 self.peek(),
                 TokenKind::Extern | TokenKind::Async | TokenKind::Function | TokenKind::Fn
             ) {
-                functions.push(self.function()?);
+                program.functions.push(self.function()?);
             } else {
                 return Err(Error::new(
                     self.span(),
-                    "expected `import`, `type`, `enum`, `class`, or `function`",
+                    "expected `import`, `type`, `enum`, `class`, `namespace`, or `function`",
                 ));
             }
         }
-        Ok(Program {
-            imports,
-            types,
-            functions,
-            classes,
-            enums,
-        })
+        Ok(())
     }
 
     fn peek(&self) -> &TokenKind {
@@ -244,6 +266,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Switch
                 | TokenKind::Match
                 | TokenKind::Try
+                | TokenKind::With
                 | TokenKind::Throw
                 | TokenKind::Return
                 | TokenKind::Break
@@ -642,7 +665,21 @@ impl<'a> Parser<'a> {
     // ---- types -----------------------------------------------------------
 
     fn type_expr(&mut self) -> Result<Ty, Error> {
-        self.type_union()
+        let check = self.type_union()?;
+        if self.eat(&TokenKind::Extends) {
+            let extends = self.type_union()?;
+            self.expect(&TokenKind::Question, "`?` in a conditional type")?;
+            let then_ty = self.type_expr()?;
+            self.expect(&TokenKind::Colon, "`:` in a conditional type")?;
+            let else_ty = self.type_expr()?;
+            return Ok(Ty::Conditional {
+                check: Box::new(check),
+                extends: Box::new(extends),
+                then_ty: Box::new(then_ty),
+                else_ty: Box::new(else_ty),
+            });
+        }
+        Ok(check)
     }
 
     fn type_union(&mut self) -> Result<Ty, Error> {
@@ -670,10 +707,40 @@ impl<'a> Parser<'a> {
     }
 
     fn type_primary(&mut self) -> Result<Ty, Error> {
-        let mut ty = if self.eat(&TokenKind::Keyof) {
+        let mut ty = if let TokenKind::Template(parts) = self.peek().clone() {
+            self.advance();
+            let mut text = String::new();
+            let mut simple = true;
+            for part in parts {
+                match part {
+                    LexTemplatePart::Text(value) => text.push_str(&value),
+                    LexTemplatePart::Expr(_) => simple = false,
+                }
+            }
+            if simple {
+                Ty::StringLiteral(text)
+            } else {
+                Ty::String
+            }
+        } else if self.eat(&TokenKind::Keyof) {
             Ty::KeyOf(Box::new(self.type_primary()?))
         } else if self.eat(&TokenKind::LBrace) {
-            Ty::Object(self.object_fields()?)
+            if self.eat(&TokenKind::LBracket) {
+                let (param, _) = self.expect_ident("a mapped type parameter")?;
+                self.expect(&TokenKind::In, "`in` in a mapped type")?;
+                let keys = self.type_expr()?;
+                self.expect(&TokenKind::RBracket, "`]` after mapped type keys")?;
+                self.expect(&TokenKind::Colon, "`:` in a mapped type")?;
+                let value = self.type_expr()?;
+                self.expect(&TokenKind::RBrace, "`}` after a mapped type")?;
+                Ty::Mapped {
+                    param,
+                    keys: Box::new(keys),
+                    value: Box::new(value),
+                }
+            } else {
+                Ty::Object(self.object_fields()?)
+            }
         } else if self.eat(&TokenKind::Null) {
             Ty::Null
         } else if self.eat(&TokenKind::Undefined) {
@@ -743,9 +810,9 @@ impl<'a> Parser<'a> {
             if matches!(self.peek(), TokenKind::RBrace) {
                 break;
             }
-            if matches!(self.peek(), TokenKind::Ident(name) if name == "readonly")
-                && matches!(self.peek_at(1), TokenKind::Ident(_))
-            {
+            let readonly = matches!(self.peek(), TokenKind::Ident(name) if name == "readonly")
+                && matches!(self.peek_at(1), TokenKind::Ident(_));
+            if readonly {
                 self.advance();
             }
             let (name, span) = self.expect_ident("a field name")?;
@@ -756,6 +823,7 @@ impl<'a> Parser<'a> {
                 name,
                 ty,
                 optional,
+                readonly,
                 span,
             });
             if !self.eat(&TokenKind::Comma) && !self.eat(&TokenKind::Semi) {
@@ -866,6 +934,16 @@ impl<'a> Parser<'a> {
         }
         if self.eat(&TokenKind::Try) {
             return self.try_statement();
+        }
+        if self.eat(&TokenKind::With) {
+            let span = self.tokens[self.index - 1].span;
+            let parenthesized = self.eat(&TokenKind::LParen);
+            let object = self.expression()?;
+            if parenthesized {
+                self.expect(&TokenKind::RParen, "`)` after a `with` object")?;
+            }
+            let body = self.block()?;
+            return Ok(Stmt::With { object, body, span });
         }
         if self.eat(&TokenKind::Throw) {
             let span = self.tokens[self.index - 1].span;

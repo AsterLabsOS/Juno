@@ -68,6 +68,24 @@ export function main(): number {
   `import * as util from "./util.juno"; util.add(1, 2);`.
 - Cycles are rejected.
 
+## Namespaces
+
+```juno
+namespace Math {
+  export function add(a: number, b: number): number {
+    return a + b;
+  }
+}
+
+export function main(): number {
+  return Math.add(1, 2);
+}
+```
+
+Namespace declarations are merged into the program. `Namespace.function(...)`
+calls are resolved to the merged function. Namespace-scoped types and classes
+share the program's name space.
+
 ## Export
 
 `export` marks a function as part of the module export table. `main` must be

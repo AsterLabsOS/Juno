@@ -228,6 +228,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
         enums: BTreeMap::new(),
         thunks: Vec::new(),
         import_thunks: BTreeMap::new(),
+        namespaces: program.namespaces.iter().cloned().collect(),
     };
 
     register_enums(&mut ctx, program, &types)?;
@@ -477,6 +478,7 @@ fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) ->
                 name: field.name.clone(),
                 ty: types.resolve_with(&field.ty, &env)?,
                 optional: false,
+                readonly: field.readonly,
                 span: field.span,
             })
         })
@@ -936,6 +938,10 @@ fn free_stmt(
                 free.extend(free_block(finally, scopes, closures, boxed, key));
             }
         }
+        Stmt::With { object, body, .. } => {
+            free.extend(free_expr(object, scopes, closures, boxed, key));
+            free.extend(free_block(body, scopes, closures, boxed, key));
+        }
         Stmt::Break { .. } | Stmt::Continue { .. } => {}
     }
     free
@@ -1096,6 +1102,7 @@ struct ModuleContext {
     enums: BTreeMap<String, EnumInfo>,
     thunks: Vec<ThunkInfo>,
     import_thunks: BTreeMap<usize, u32>,
+    namespaces: BTreeSet<String>,
 }
 
 impl ModuleContext {
@@ -1460,7 +1467,9 @@ fn avm_type(ty: &Ty) -> Type {
         | Ty::Array(_)
         | Ty::Intersection(_)
         | Ty::Union(_)
-        | Ty::Function { .. } => Type::AnyRef,
+        | Ty::Function { .. }
+        | Ty::Conditional { .. }
+        | Ty::Mapped { .. } => Type::AnyRef,
     }
 }
 
@@ -1539,6 +1548,8 @@ struct FnCompiler<'a> {
     continues: Vec<String>,
     labels: Vec<(String, String, Option<String>)>,
     pending_label: Option<String>,
+    finally_blocks: Vec<Block>,
+    with_stack: Vec<(u8, Ty)>,
     ret: Ty,
     boxed: BTreeSet<String>,
     env: BTreeMap<String, Ty>,
@@ -1574,6 +1585,8 @@ impl<'a> FnCompiler<'a> {
             continues: Vec::new(),
             labels: Vec::new(),
             pending_label: None,
+            finally_blocks: Vec::new(),
+            with_stack: Vec::new(),
             ret,
             boxed,
             env,
@@ -1825,6 +1838,7 @@ impl<'a> FnCompiler<'a> {
                         self.asm.reg(Op::Mov, 0, reg);
                     }
                 }
+                self.run_finally_blocks()?;
                 self.asm.ret();
                 Ok(())
             }
@@ -1844,6 +1858,7 @@ impl<'a> FnCompiler<'a> {
                         .cloned()
                         .ok_or_else(|| Error::new(*span, "`break` outside a loop or switch"))?
                 };
+                self.run_finally_blocks()?;
                 self.asm.jump(&target);
                 Ok(())
             }
@@ -1863,6 +1878,7 @@ impl<'a> FnCompiler<'a> {
                         .cloned()
                         .ok_or_else(|| Error::new(*span, "`continue` outside a loop"))?
                 };
+                self.run_finally_blocks()?;
                 self.asm.jump(&target);
                 Ok(())
             }
@@ -1878,6 +1894,7 @@ impl<'a> FnCompiler<'a> {
                 finally,
                 ..
             } => self.compile_try(body, catch.as_ref(), finally.as_ref()),
+            Stmt::With { object, body, .. } => self.compile_with(object, body),
         }
     }
 
@@ -2222,9 +2239,18 @@ impl<'a> FnCompiler<'a> {
     ) -> Result<(), Error> {
         let handler = self.fresh_label("catch");
         let after = self.fresh_label("after_try");
+        if let Some(finally) = finally {
+            self.finally_blocks.push(finally.clone());
+        }
         self.asm.push_handler(&handler);
-        self.compile_block(body)?;
+        let body_result = self.compile_block(body);
         self.asm.pop_handler();
+        if let Err(error) = body_result {
+            if finally.is_some() {
+                self.finally_blocks.pop();
+            }
+            return Err(error);
+        }
         self.asm.jump(&after);
         self.asm.label(&handler);
         if let Some(catch) = catch {
@@ -2232,10 +2258,13 @@ impl<'a> FnCompiler<'a> {
             self.asm.catch_value(value);
             self.scopes.push(BTreeMap::new());
             self.bind_pattern(&catch.pattern, &Ty::Any, value, false)?;
-            self.compile_block(&catch.body)?;
+            let result = self.compile_block(&catch.body);
             self.scopes.pop();
+            result?;
         } else {
-            self.asm.label(&after);
+            if finally.is_some() {
+                self.finally_blocks.pop();
+            }
             if let Some(finally) = finally {
                 self.compile_block(finally)?;
             }
@@ -2243,12 +2272,31 @@ impl<'a> FnCompiler<'a> {
             self.asm.catch_value(value);
             self.asm.throw(value);
             self.asm.trap(0);
+            self.asm.label(&after);
+            if let Some(finally) = finally {
+                self.compile_block(finally)?;
+            }
             return Ok(());
         }
         self.asm.label(&after);
+        if finally.is_some() {
+            self.finally_blocks.pop();
+        }
         if let Some(finally) = finally {
             self.compile_block(finally)?;
         }
+        Ok(())
+    }
+
+    fn run_finally_blocks(&mut self) -> Result<(), Error> {
+        if self.finally_blocks.is_empty() {
+            return Ok(());
+        }
+        let blocks = std::mem::take(&mut self.finally_blocks);
+        for block in blocks.iter().rev() {
+            self.compile_block(block)?;
+        }
+        self.finally_blocks = blocks;
         Ok(())
     }
 
@@ -2442,6 +2490,16 @@ impl<'a> FnCompiler<'a> {
                     ret: Box::new(Ty::Class(name.to_string())),
                 },
             ));
+        }
+        let with_field = self.with_stack.iter().rev().find_map(|(reg, ty)| {
+            self.types
+                .field(ty, name)
+                .map(|(index, field_ty)| (*reg, index, field_ty))
+        });
+        if let Some((reg, index, field_ty)) = with_field {
+            let dest = self.alloc_temp()?;
+            self.asm.struct_get(dest, reg, index as u16);
+            return Ok((dest, field_ty));
         }
         Err(Error::new(span, format!("unknown variable '{name}'")))
     }
@@ -2667,6 +2725,7 @@ impl<'a> FnCompiler<'a> {
                             name: name.clone(),
                             ty: ty.clone(),
                             optional: false,
+                            readonly: false,
                             span: *span,
                         },
                     );
@@ -3072,6 +3131,16 @@ impl<'a> FnCompiler<'a> {
                     return Ok(CallTarget::Import(index));
                 }
             } else if path.len() == 2 {
+                if self.ctx.namespaces.contains(&path[0]) {
+                    let name = &path[1];
+                    if let Some(function) = self.functions.get(name) {
+                        return Ok(CallTarget::Local(function.clone()));
+                    }
+                    return Err(Error::new(
+                        callee.span(),
+                        format!("namespace '{}' has no function '{name}'", path[0]),
+                    ));
+                }
                 if self.ctx.imports.user_namespaces.contains(&path[0]) {
                     let name = &path[1];
                     if let Some(function) = self.functions.get(name) {
@@ -3757,6 +3826,19 @@ impl<'a> FnCompiler<'a> {
         Ok((dest, Ty::Bool))
     }
 
+    fn compile_with(&mut self, object: &Expr, body: &Block) -> Result<(), Error> {
+        let (object_reg, object_ty) = self.expression(object)?;
+        let object_ty = self.resolve(&object_ty)?;
+        let local_mark = self.next_local;
+        let local = self.alloc_local()?;
+        self.asm.reg(Op::Mov, local, object_reg);
+        self.with_stack.push((local, object_ty));
+        let result = self.compile_block(body);
+        self.with_stack.pop();
+        self.next_local = local_mark;
+        result
+    }
+
     fn compile_logical_assign(
         &mut self,
         target: &Expr,
@@ -3842,14 +3924,25 @@ impl<'a> FnCompiler<'a> {
     fn prepare_target(&mut self, target: &Expr) -> Result<PreparedTarget, Error> {
         match target {
             Expr::Var(name, span) => {
-                let var = self.lookup(name, *span)?;
-                if !var.mutable {
-                    return Err(Error::new(
-                        *span,
-                        format!("cannot assign to immutable binding `{name}`"),
-                    ));
+                if let Some(var) = self.lookup_optional(name) {
+                    if !var.mutable {
+                        return Err(Error::new(
+                            *span,
+                            format!("cannot assign to immutable binding `{name}`"),
+                        ));
+                    }
+                    return Ok(PreparedTarget::Var(var));
                 }
-                Ok(PreparedTarget::Var(var))
+                for (object, ty) in self.with_stack.iter().rev() {
+                    if let Some((index, field_ty)) = self.types.field(ty, name) {
+                        return Ok(PreparedTarget::Member {
+                            object: *object,
+                            index: index as u16,
+                            ty: field_ty,
+                        });
+                    }
+                }
+                Err(Error::new(*span, format!("unknown variable '{name}'")))
             }
             Expr::Member { object, name, span } => {
                 let (object_reg, object_ty) = self.expression(object)?;
@@ -3859,6 +3952,12 @@ impl<'a> FnCompiler<'a> {
                     && let Some(class) = self.ctx.classes.get(class_name)
                     && class.readonly.contains(name)
                 {
+                    return Err(Error::new(
+                        *span,
+                        format!("cannot assign to readonly field '{name}'"),
+                    ));
+                }
+                if !self.allow_readonly && self.types.field_readonly(&object_ty, name) {
                     return Err(Error::new(
                         *span,
                         format!("cannot assign to readonly field '{name}'"),
@@ -4147,7 +4246,9 @@ impl<'a> FnCompiler<'a> {
                     | Ty::Generic(_)
                     | Ty::KeyOf(_)
                     | Ty::Intersection(_)
-                    | Ty::Union(_) => {
+                    | Ty::Union(_)
+                    | Ty::Conditional { .. }
+                    | Ty::Mapped { .. } => {
                         self.asm.reg3(Op::RefEq, dest, a, b);
                         if !equal {
                             let inverted = self.alloc_temp()?;
@@ -4517,7 +4618,7 @@ impl<'a> FnCompiler<'a> {
                 self.asm.const_unit(0);
                 self.asm.ret();
             }
-            Ty::Generic(_) | Ty::Intersection(_) => {
+            Ty::Generic(_) | Ty::Intersection(_) | Ty::Conditional { .. } | Ty::Mapped { .. } => {
                 self.asm.trap(0);
             }
         }
@@ -4807,11 +4908,6 @@ impl<'a> FnCompiler<'a> {
             }
         }
         None
-    }
-
-    fn lookup(&self, name: &str, span: Span) -> Result<Var, Error> {
-        self.lookup_optional(name)
-            .ok_or_else(|| Error::new(span, format!("unknown variable '{name}'")))
     }
 
     fn field(&self, ty: &Ty, name: &str, span: Span) -> Result<(usize, Ty), Error> {
