@@ -1,0 +1,209 @@
+# Juno
+
+Juno is a JavaScript-like language for the Aster OS. It compiles ahead of time
+to verified AVM1 bytecode and packages the result as an `.avmpkg`. The OS never
+sees Juno source at runtime.
+
+This repository is the standalone compiler. The Aster OS project consumes it as
+the `junolang` crate and builds its apps with the `aster` target.
+
+> **Target scope:** Aster is the only compilation target in this build. The
+> target is selected by `juno.json`.
+
+## Install and run
+
+```text
+cargo build --release
+cargo run -- init hello
+cargo run -- check hello
+cargo run -- build hello
+cargo run -- sdk --sdk /path/to/aster/sdk
+cargo run -- targets
+```
+
+The binary is named `juno`.
+
+## Documentation
+
+The full language reference is in [`docs/`](docs/README.md):
+
+- [Getting started](docs/getting-started.md)
+- [Variables](docs/variables.md)
+- [Types](docs/types.md)
+- [Functions](docs/functions.md)
+- [Operators](docs/operators.md)
+- [Control flow](docs/control-flow.md)
+- [Collections](docs/collections.md)
+- [Classes and enums](docs/classes-and-enums.md)
+- [Closures and async](docs/closures-async.md)
+- [Modules](docs/modules.md)
+- [JSX](docs/jsx.md)
+- [Project layout](docs/project-layout.md)
+- [CLI](docs/cli.md)
+- [Targets](docs/targets.md)
+- [Diagnostics](docs/diagnostics.md)
+- [Compatibility](docs/compatibility.md)
+- [Limitations](docs/limitations.md)
+
+## A project
+
+Every project has three things:
+
+```text
+hello/
+  juno.json          target and UI factory configuration
+  manifest.toml      package identity, entry point, permissions
+  src/main.juno      application source
+```
+
+`juno.json`:
+
+```json
+{
+  "target": "aster",
+  "ui": {
+    "factory": "AsterUI.createElement",
+    "fragment": "AsterUI.createFragment"
+  }
+}
+```
+
+`target` defaults to `aster`. The `ui` entries default to the two Aster UI
+symbols above. A project can point them at another factory; the target resolves
+the path through a namespace import or the target's linker symbols.
+
+## The language
+
+Juno is deliberately closer to JavaScript/TypeScript than to Rust. The current
+surface includes:
+
+```juno
+import { width, height, clear, text, present } from "os:ui";
+import * as ui from "os:ui";
+
+type Account = { id: number };
+type User = Account & {
+  username: string
+};
+
+export function draw(user: User): number {
+  const cx = width() / 2;
+  const cy = height() / 2;
+
+  clear(0x0d1117);
+  text(cx, cy, 2, 0xf2f2f2, user.username);
+  present();
+  return 0;
+}
+```
+
+### Types
+
+- Primitive names are lowercase: `number`, `long`, `float`, `boolean`,
+  `string`, `void`, and `any`. The compatibility spellings `Int`, `Long`,
+  `Float`, `Bool`, `String`, and `Unit` are accepted for existing Aster apps.
+- Object types are structural: `{ username: string, id: number }`.
+- `&` intersects object types. Fields are merged and canonicalised by name.
+- `|` unions and `field?: T` optional fields are supported.
+- Type aliases are declared with `type Name = ...` and can be generic.
+- Arrays (`T[]`/`Array<T>`), maps (`Map<K,V>`), object literals, array literals,
+  member access, indexing, destructuring, and spread of typed values are
+  supported.
+- Classes, enums (including payload variants), functions with defaults and rest
+  parameters, closures, first-class functions, async/await, and try/catch are
+  supported.
+- There is no implicit numeric coercion. Use the declared type deliberately.
+
+### Memory management
+
+Juno has no pointers, `new`, `alloc`, `free`, or manual lifetime annotations.
+Strings, objects, and arrays are opaque managed references. The target runtime
+owns allocation and collection; the Aster target declares a tracing-GC memory
+model. The compiler only emits reference operations that the VM already
+understands. A function that can fall through while returning a reference traps
+instead of inventing an invalid value.
+
+The current Aster bring-up heap is append-only; collecting those objects is a
+VM milestone. It does not change Juno source or bytecode: when the VM gains its
+collector, existing packages become reclaimable without recompilation.
+
+### JSX
+
+JSX is lowered during parsing to the configured UI factory:
+
+```juno
+export function main(): number {
+  const view = <Panel title="Aster">
+    <Text>Hello</Text>
+    {message}
+  </Panel>;
+  return 0;
+}
+```
+
+With the default configuration this becomes a call shaped like:
+
+```text
+AsterUI.createElement("Panel", props, children)
+```
+
+and a fragment `<>...</>` becomes:
+
+```text
+AsterUI.createFragment(children)
+```
+
+A tag resolves to a function reference when it names a Juno function, class, or
+imported function; otherwise it is passed to the factory as a string name. The OS
+linker owns the name registry and decides how a string component name renders.
+The compiler does **not** implement Aster UI.
+
+Because AVM host imports have a fixed arity, the Aster target packs variadic JSX
+children into one managed array and passes props as a key/value array
+(`["title", value, ...]`). This preserves property names without requiring
+runtime key enumeration.
+
+## The Aster target
+
+The target lives under `src/compilation/targets/aster/`:
+
+- `mod.rs` selects the target.
+- `codegen.rs` lowers Juno to AVM1.
+- `src/avm/` vendors the module/package writer and the host-import catalogue
+  the compiler validates against.
+
+The target's contract is the VM's host ABI, mirrored in `src/avm/abi.rs`.
+That file is the single place to update when the Aster VM gains or changes a
+host operation; the fixture SDK test fails if a declaration and the table drift
+apart.
+
+- every SDK import must resolve to a VM host import;
+- every host import has a permission, if it needs one;
+- the compiler records the permissions a package uses, and the manifest must
+  declare them;
+- the VM checks the permission on every call. A missing grant blocks the
+  calling process thread while the trusted consent sheet is shown. Other
+  languages and services therefore see the same synchronous contract and do
+  not need special handling.
+
+The compiler is not a security boundary. The VM is.
+
+## Compatibility with existing Aster apps
+
+The parser still accepts `fn`, `->`, `Int`, and the other legacy primitive
+spellings, so the existing `apps/os/welcome` and `apps/user/hello` sources
+continue to compile while they migrate to `function` and lowercase types.
+`juno.json` is required for `juno build`; `juno check` can run without one.
+
+## Current limits
+
+- Aster is the only target.
+- Packages using nullish values, maps, closures, async functions, exceptions,
+  template literals, or rest/default parameters require the VM extensions in
+  [docs/targets.md](docs/targets.md).
+- Generic function and class parameters are erased to `any` at runtime.
+- A `finally` block does not yet run when a return or break leaves a `try` while
+  the finally is active.
+- A function has a bounded local-register budget; split complex functions into
+  smaller steps.
+- See [docs/limitations.md](docs/limitations.md) for the complete list.

@@ -1,0 +1,7 @@
+// os:net — network requests.
+//
+// The runtime checks network.request and the manifest must list exact https
+// destinations. netd is not present in the QEMU slice yet, so the host returns
+// unavailable after the permission check rather than bypassing it.
+
+extern fn request(url: String) -> Int;

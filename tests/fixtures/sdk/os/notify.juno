@@ -1,0 +1,6 @@
+// os:notify — platform notification cards.
+//
+// The runtime checks notifications.post and raises the trusted consent sheet on
+// first use. The app never draws the notification itself.
+
+extern fn post(title: String, body: String) -> Unit;

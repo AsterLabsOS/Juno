@@ -1,0 +1,805 @@
+use crate::ast::{Expr, Stmt};
+use crate::avm::format::Module;
+use crate::avm::package::Package;
+use crate::{ProjectConfig, sdk};
+use std::path::{Path, PathBuf};
+
+fn sdk_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("sdk")
+}
+
+fn load_sdk() -> sdk::Sdk {
+    sdk::load(&sdk_root()).expect("fixture sdk")
+}
+
+fn manifest(permissions: &str) -> String {
+    format!(
+        "manifest-version = 1\n\
+         id = \"com.example.test\"\n\
+         name = \"Test\"\n\
+         version = \"1.0.0\"\n\
+         publisher = \"Test\"\n\
+         entry = \"app.main\"\n\
+         runtime = \"avm1\"\n\
+         min-os = \"0.1\"\n\
+         maximum-memory = 16777216\n\
+         {permissions}"
+    )
+}
+
+fn compile(source: &str) -> crate::CompiledModule {
+    crate::build::compile_source(source, &load_sdk()).expect("compile")
+}
+
+fn parsed_module(compiled: &crate::CompiledModule) -> Module {
+    Module::parse(&compiled.module).expect("module verifies")
+}
+
+fn callee_path(expression: &Expr) -> Option<Vec<String>> {
+    match expression {
+        Expr::Var(name, _) => Some(vec![name.clone()]),
+        Expr::Member { object, name, .. } => {
+            let mut path = callee_path(object)?;
+            path.push(name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn compiles_javascript_like_syntax() {
+    let source = "
+        export function main(): number {
+            const base = 40;
+            let extra = 2;
+            extra = extra + 0;
+            return base + extra;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(module.export("main").is_some());
+    assert!(compiled.exports.contains(&"main".to_string()));
+}
+
+#[test]
+fn accepts_legacy_fn_and_type_names_for_the_existing_apps() {
+    let source = "
+        fn add(a: Int, b: Int) -> Int {
+            return a + b;
+        }
+
+        export fn main() -> Int {
+            return add(19, 23);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn semicolons_are_optional_between_common_statements() {
+    let source = "
+        type Base = { id: number }
+        type User = Base & { username: string }
+
+        export function main(): number {
+            const user: User = { id: 1, username: \"a\" }
+            return user.id
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn resolves_structural_intersection_types() {
+    let source = "
+        type Account = { id: number };
+        type User = Account & { username: string };
+
+        export function main(): number {
+            const user: User = { id: 7, username: \"aster\" };
+            return user.id;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn identical_nested_types_from_different_aliases_intersect() {
+    let source = "
+        type A = { inner: { a: number } };
+        type B = { inner: { a: number } };
+        type C = A & B;
+
+        export function main(): number {
+            const value: C = { inner: { a: 1 } };
+            return value.inner.a;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn projects_extra_fields_when_assigning_to_a_narrower_type() {
+    let source = "
+        type User = { username: string };
+
+        export function main(): number {
+            const user: User = { username: \"aster\", hidden: 99 };
+            return user.username.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn reshapes_nested_objects_recursively() {
+    let source = "
+        type Inner = { a: number };
+        type Outer = { inner: Inner };
+
+        export function main(): number {
+            const value: Outer = { inner: { a: 1, z: 2 } };
+            return value.inner.a;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn postfix_array_types_and_prefix_array_types_are_equivalent() {
+    let source = "
+        function count(values: string[]): number {
+            return values.length;
+        }
+
+        export function main(): number {
+            const values: number[] = [1, 2, 3];
+            const names: [string] = [\"a\", \"b\"];
+            return values[0] + count(names);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn object_fields_named_length_are_not_confused_with_array_length() {
+    let source = "
+        export function main(): number {
+            const record = { length: 7 };
+            return record.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_object_and_array_literals_with_member_access() {
+    let source = "
+        export function main(): number {
+            const values = [1, 2, 3];
+            values[1] = 5;
+            const record = { name: \"aster\", count: values[1] };
+            return record.count + values.length;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(module.export("main").is_some());
+}
+
+#[test]
+fn compiles_object_spread_of_an_object_literal() {
+    let source = "
+        type Base = { a: number };
+        type Both = Base & { b: string };
+
+        export function main(): number {
+            const value: Both = { ...{ a: 1 }, b: \"x\" };
+            return value.a;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn namespace_imports_support_member_calls() {
+    let source = "
+        import * as ui from \"os:ui\";
+
+        export function main(): number {
+            return ui.width() + ui.height();
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(module.export("main").is_some());
+    assert_eq!(compiled.permissions, vec!["ui.window".to_string()]);
+}
+
+#[test]
+fn jsx_lowers_to_the_default_aster_factory() {
+    let source = "
+        export function main(): number {
+            const element = <div id=\"root\">hello {1}</div>;
+            return 0;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(
+        module
+            .imports
+            .iter()
+            .any(|import| import.interface == "aster.ui" && import.method == "create_element"),
+        "JSX should import the Aster UI factory"
+    );
+    assert!(compiled.permissions.contains(&"ui.window".to_string()));
+}
+
+#[test]
+fn jsx_fragments_lower_to_the_fragment_helper() {
+    let source = "
+        export function main(): number {
+            const element = <>hello</>;
+            return 0;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(
+        module
+            .imports
+            .iter()
+            .any(|import| import.interface == "aster.ui" && import.method == "create_fragment"),
+        "fragments should import the Aster fragment helper"
+    );
+}
+
+#[test]
+fn jsx_factory_path_comes_from_juno_json() {
+    let config = ProjectConfig::from_json(
+        r#"{ "target": "aster", "ui": { "factory": "MyUI.h", "fragment": "MyUI.frag" } }"#,
+    )
+    .expect("config");
+    let program = crate::parser::parse_with_jsx(
+        "export function main() { const element = <div/>; return 0; }",
+        &config.jsx(),
+    )
+    .expect("parse");
+    let statement = &program.functions[0].body.as_ref().expect("body").statements[0];
+    let Stmt::Let { value, .. } = statement else {
+        panic!("expected a let statement");
+    };
+    let Expr::Call { callee, .. } = value else {
+        panic!("expected a lowered call");
+    };
+    assert_eq!(
+        callee_path(callee),
+        Some(vec!["MyUI".to_string(), "h".to_string()])
+    );
+}
+
+#[test]
+fn jsx_component_tags_are_passed_by_name() {
+    let program = crate::parser::parse(
+        "export function main() { const element = <Button label=\"go\" />; return 0; }",
+    )
+    .expect("parse");
+    let statement = &program.functions[0].body.as_ref().expect("body").statements[0];
+    let Stmt::Let { value, .. } = statement else {
+        panic!("expected a let statement");
+    };
+    let Expr::Call { args, .. } = value else {
+        panic!("expected a lowered call");
+    };
+    assert!(matches!(
+        &args[0],
+        crate::ast::CallArg::Value(Expr::JsxTag { name, .. }) if name == "Button"
+    ));
+}
+
+#[test]
+fn jsx_props_and_children_are_arrays() {
+    let program = crate::parser::parse(
+        "export function main() { const element = <Button label=\"go\">click</Button>; return 0; }",
+    )
+    .expect("parse");
+    let statement = &program.functions[0].body.as_ref().expect("body").statements[0];
+    let Stmt::Let { value, .. } = statement else {
+        panic!("expected a let statement");
+    };
+    let Expr::Call { callee, args, .. } = value else {
+        panic!("expected a lowered call");
+    };
+    assert_eq!(
+        callee_path(callee),
+        Some(vec!["AsterUI".to_string(), "createElement".to_string()])
+    );
+    assert_eq!(args.len(), 3);
+    assert!(matches!(
+        args[1],
+        crate::ast::CallArg::Value(Expr::Array(..))
+    ));
+    assert!(matches!(
+        args[2],
+        crate::ast::CallArg::Value(Expr::Array(..))
+    ));
+}
+
+#[test]
+fn builds_a_package_and_checks_permissions() {
+    let source = "
+        import { read_text } from \"os:fs\";
+        export function main(): number {
+            const value = read_text(\"app://data/notes.txt\");
+            return 0;
+        }
+    ";
+    let permissions = "[[permissions]]\nkind = \"files.read\"\nreason = \"Read app data\"\n";
+    let package =
+        crate::build_package(source, &manifest(permissions), &sdk_root()).expect("build package");
+    let package = Package::parse(&package).expect("package parses");
+    assert_eq!(package.manifest.id, "com.example.test");
+    assert!(package.entry_module().is_some());
+}
+
+#[test]
+fn rejects_a_capability_the_manifest_does_not_declare() {
+    let source = "
+        import { read_text } from \"os:fs\";
+        export function main(): number {
+            const value = read_text(\"app://data/notes.txt\");
+            return 0;
+        }
+    ";
+    let error = crate::build_package(source, &manifest(""), &sdk_root()).expect_err("must reject");
+    assert!(error.to_string().contains("files.read"), "{error}");
+}
+
+#[test]
+fn unknown_targets_are_rejected() {
+    let config = ProjectConfig::from_json(r#"{ "target": "wasm" }"#).expect("config");
+    let sdk = load_sdk();
+    let error = crate::build::compile_source_with_config(
+        "export function main(): number { return 0; }",
+        &sdk,
+        &config,
+    )
+    .expect_err("must reject");
+    assert!(error.to_string().contains("unknown compilation target"));
+}
+
+#[test]
+fn sdk_declarations_match_the_aster_vm_abi() {
+    let sdk = load_sdk();
+    let mut count = 0;
+    for interface in sdk.modules() {
+        for function in interface.functions.values() {
+            let spec = crate::avm::abi::resolve(&interface.interface, &function.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "SDK exposes {}.{} but the Aster target does not enforce it",
+                        interface.interface, function.name
+                    )
+                });
+            assert_eq!(spec.params, function.params.len());
+            let expected = match spec.result {
+                crate::avm::abi::HostResult::Unit => crate::Ty::Unit,
+                crate::avm::abi::HostResult::I32 => crate::Ty::Int,
+                crate::avm::abi::HostResult::I64 => crate::Ty::Long,
+                crate::avm::abi::HostResult::Bool => crate::Ty::Bool,
+                crate::avm::abi::HostResult::String => crate::Ty::String,
+                crate::avm::abi::HostResult::AnyRef => crate::Ty::Any,
+            };
+            assert_eq!(function.ret, expected);
+            count += 1;
+        }
+    }
+    assert!(count >= 10, "expected a useful SDK surface");
+}
+
+#[test]
+fn aster_is_the_only_target_and_uses_managed_memory() {
+    let targets = crate::compilation::available_targets();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].name, "aster");
+    assert_eq!(
+        targets[0].memory_model,
+        crate::compilation::target::MemoryModel::TracingGc
+    );
+}
+
+#[test]
+fn parses_juno_json_defaults_and_overrides() {
+    let default = ProjectConfig::from_json("{}").expect("default");
+    assert_eq!(default.target, "aster");
+    assert_eq!(default.ui_factory, "AsterUI.createElement");
+
+    let custom = ProjectConfig::from_json(
+        r#"{ "target": "aster", "ui": { "factory": "UI.h", "fragment": "UI.fragment" } }"#,
+    )
+    .expect("custom");
+    assert_eq!(custom.ui_factory, "UI.h");
+    assert_eq!(custom.ui_fragment, "UI.fragment");
+}
+
+#[test]
+fn builds_a_project_from_juno_json() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-project-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        src.join("main.juno"),
+        "export function main(): number { return 0; }",
+    )
+    .expect("source");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    assert!(output.package.is_file());
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn compiles_for_do_while_switch_match_and_ternary() {
+    let source = "
+        export function main(): number {
+            let sum = 0;
+            for (let i = 0; i < 10; i = i + 1) {
+                sum = sum + i;
+            }
+            let j = 0;
+            do { j = j + 1; } while (j < 3);
+            const value = sum == 45 ? j : 0;
+            switch (value) {
+                case 3: return match_value(value);
+                default: return 0;
+            }
+        }
+
+        function match_value(value: number): number {
+            match (value) {
+                case 3: return 7;
+                default: return 0;
+            }
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_bitwise_compound_and_update_operators() {
+    let source = "
+        export function main(): number {
+            let value = 0xF0 & 0x0F;
+            value |= 0x01;
+            value ^= 0x03;
+            value <<= 2;
+            value >>= 1;
+            value = ~value;
+            value += 1;
+            value -= 1;
+            value *= 2;
+            value /= 2;
+            value %= 97;
+            value++;
+            ++value;
+            value--;
+            --value;
+            return value;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_destructuring_and_rest_patterns() {
+    let source = "
+        type Point = { x: number, y: number };
+
+        export function main(): number {
+            const point: Point = { x: 1, y: 2 };
+            const { x, y } = point;
+            const [a, b, ...rest] = [3, 4, 5, 6];
+            return x + y + a + b + rest.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_rest_and_default_parameters() {
+    let source = "
+        function sum(base: number = 10, ...values: number[]): number {
+            let total = base;
+            for (const value of values) {
+                total = total + value;
+            }
+            return total;
+        }
+
+        export function main(): number {
+            return sum(1, 2, 3) + sum();
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_null_optional_chaining_and_nullish_coalescing() {
+    let source = "
+        type User = { name: string };
+
+        function maybe(flag: boolean): User | null {
+            if (flag) { return { name: \"aster\" }; }
+            return null;
+        }
+
+        export function main(): number {
+            const user = maybe(false);
+            const name = user?.name ?? \"none\";
+            return name.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_optional_method_and_call_chains() {
+    let source = "
+        class Box {
+            value: number = 1;
+            get(): number { return this.value; }
+        }
+
+        function maybe(flag: boolean): Box | null {
+            return flag ? new Box() : null;
+        }
+
+        export function main(): number {
+            const box = maybe(false);
+            const callback: (() => number) | null = null;
+            return (box?.get() ?? 0) + (callback?.() ?? 0);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_template_literals() {
+    let source = "
+        export function main(): number {
+            const name = \"Aster\";
+            const count = 3;
+            const message = `Hello, ${name}! ${count}`;
+            return message.length;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_classes_construction_and_method_calls() {
+    let source = "
+        class Counter {
+            value: number = 0;
+            constructor(start: number) { this.value = start; }
+            add(amount: number): number {
+                this.value = this.value + amount;
+                return this.value;
+            }
+        }
+
+        export function main(): number {
+            const counter = new Counter(2);
+            counter.add(3);
+            return counter.value;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_simple_and_payload_enums() {
+    let source = "
+        enum Color { Red, Green, Blue }
+        enum Maybe { None, Some(number) }
+
+        export function main(): number {
+            const color = Color.Green;
+            const value = Maybe.Some(42);
+            switch (color) {
+                case Color.Red: return 1;
+                case Color.Green: return value.p0;
+                default: return 3;
+            }
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_maps() {
+    let source = "
+        export function main(): number {
+            const map = new Map<string, number>();
+            map.set(\"a\", 1);
+            map.set(\"b\", 2);
+            if (map.has(\"a\")) {
+                return map.get(\"a\") ?? 0;
+            }
+            return map.size;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_closures_and_first_class_functions() {
+    let source = "
+        function makeAdder(base: number): (number) => number {
+            return (value: number): number => base + value;
+        }
+
+        export function main(): number {
+            const add = makeAdder(10);
+            return add(5);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_async_await_and_try_catch() {
+    let source = "
+        async function compute(): number {
+            return 42;
+        }
+
+        async function run(): number {
+            try {
+                return await compute();
+            } catch (error) {
+                return 0;
+            }
+        }
+
+        export function main(): number {
+            const task = run();
+            return 0;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_generic_type_aliases_and_functions() {
+    let source = "
+        type Box<T> = { value: T };
+
+        function identity<T>(value: T): T {
+            return value;
+        }
+
+        export function main(): number {
+            const number: number = identity(5);
+            const box: Box<number> = { value: number };
+            return box.value;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_user_modules_and_import_aliases() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-module-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        src.join("util.juno"),
+        "export function add(a: number, b: number): number { return a + b; }",
+    )
+    .expect("util");
+    std::fs::write(
+        src.join("main.juno"),
+        "import { add as plus } from \"./util.juno\";\nexport function main(): number { return plus(1, 2); }",
+    )
+    .expect("main");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn compiles_jsx_function_components() {
+    let source = "
+        function Button(props: any, children: any[]): any {
+            return children;
+        }
+
+        export function main(): number {
+            const element = <Button label=\"go\">click</Button>;
+            return 0;
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(
+        module
+            .imports
+            .iter()
+            .any(|import| import.interface == "aster.ui" && import.method == "create_element")
+    );
+}
+
+fn unique() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}

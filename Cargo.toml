@@ -1,0 +1,18 @@
+[package]
+name = "junolang"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Juno: a JavaScript-like language that compiles ahead of time for the Aster OS"
+
+[workspace]
+
+[lib]
+name = "junolang"
+path = "src/lib.rs"
+
+[[bin]]
+name = "juno"
+path = "src/main.rs"
+
+[dependencies]

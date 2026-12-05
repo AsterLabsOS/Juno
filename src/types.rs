@@ -1,0 +1,553 @@
+//! Structural type resolution and assignability.
+//!
+//! Juno object types are structural sets of fields. `&` merges the field sets of
+//! object types, which gives the requested:
+//!
+//! ```text
+//! type User = SomeOtherType & { username: string }
+//! ```
+//!
+//! Fields are canonicalised by name. That makes the AVM struct layout stable: a
+//! field's index is derived from its position in the sorted field list, so two
+//! values with the same fields always have the same runtime layout.
+
+use crate::ast::{ClassDecl, EnumDecl, Field, Pattern, Program, Span, Ty, TypeAlias};
+use crate::error::Error;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Default)]
+pub struct TypeTable {
+    aliases: BTreeMap<String, TypeAlias>,
+    /// Class instance types are registered as structural objects.
+    classes: BTreeMap<String, ClassDecl>,
+    class_fields: BTreeMap<String, Vec<Field>>,
+    enums: BTreeMap<String, EnumDecl>,
+    enum_fields: BTreeMap<String, Vec<Field>>,
+}
+
+impl TypeTable {
+    pub fn new(program: &Program) -> Result<Self, Error> {
+        let mut aliases = BTreeMap::new();
+        for alias in &program.types {
+            if aliases.insert(alias.name.clone(), alias.clone()).is_some() {
+                return Err(Error::new(
+                    alias.span,
+                    format!("duplicate type '{}'", alias.name),
+                ));
+            }
+        }
+        let mut classes = BTreeMap::new();
+        for class in &program.classes {
+            classes.insert(class.name.clone(), class.clone());
+        }
+        let mut class_fields = BTreeMap::new();
+        let class_names: Vec<String> = classes.keys().cloned().collect();
+        for name in class_names {
+            let mut seen = Vec::new();
+            let fields = merge_class_fields(&classes, &name, &mut seen)?;
+            class_fields.insert(name, fields);
+        }
+        let mut enums = BTreeMap::new();
+        let mut enum_fields = BTreeMap::new();
+        for enumeration in &program.enums {
+            let mut fields = vec![Field {
+                name: "tag".to_string(),
+                ty: Ty::Int,
+                optional: false,
+                span: enumeration.span,
+            }];
+            let max_payload = enumeration
+                .variants
+                .iter()
+                .map(|variant| variant.payload.len())
+                .max()
+                .unwrap_or(0);
+            for index in 0..max_payload {
+                let mut payload_types = Vec::new();
+                for variant in &enumeration.variants {
+                    if let Some(ty) = variant.payload.get(index) {
+                        payload_types.push(ty.clone());
+                    }
+                }
+                let ty = if payload_types
+                    .iter()
+                    .all(|candidate| candidate == &payload_types[0])
+                {
+                    payload_types[0].clone()
+                } else {
+                    Ty::Any
+                };
+                fields.push(Field {
+                    name: format!("p{index}"),
+                    ty,
+                    optional: false,
+                    span: enumeration.span,
+                });
+            }
+            enum_fields.insert(enumeration.name.clone(), fields);
+            enums.insert(enumeration.name.clone(), enumeration.clone());
+        }
+        Ok(Self {
+            aliases,
+            classes,
+            class_fields,
+            enums,
+            enum_fields,
+        })
+    }
+
+    pub fn alias(&self, name: &str) -> Option<&TypeAlias> {
+        self.aliases.get(name)
+    }
+
+    pub fn class(&self, name: &str) -> Option<&ClassDecl> {
+        self.classes.get(name)
+    }
+
+    pub fn class_fields(&self, name: &str) -> Option<&Vec<Field>> {
+        self.class_fields.get(name)
+    }
+
+    pub fn enums(&self) -> impl Iterator<Item = &EnumDecl> {
+        self.enums.values()
+    }
+
+    /// Resolve aliases, generics, unions, and intersections into concrete types.
+    pub fn resolve(&self, ty: &Ty) -> Result<Ty, Error> {
+        self.resolve_with(ty, &BTreeMap::new())
+    }
+
+    pub fn resolve_with(&self, ty: &Ty, env: &BTreeMap<String, Ty>) -> Result<Ty, Error> {
+        self.resolve_inner(ty, env, &mut Vec::new())
+    }
+
+    fn resolve_inner(
+        &self,
+        ty: &Ty,
+        env: &BTreeMap<String, Ty>,
+        seen: &mut Vec<String>,
+    ) -> Result<Ty, Error> {
+        match ty {
+            Ty::Named(name) => {
+                if let Some(primitive) = Ty::from_name(name) {
+                    return Ok(primitive);
+                }
+                if let Some(bound) = env.get(name) {
+                    return Ok(bound.clone());
+                }
+                if seen.iter().any(|item| item == name) {
+                    return Err(Error::plain(format!("recursive type alias '{name}'")));
+                }
+                if let Some(alias) = self.aliases.get(name) {
+                    if !alias.params.is_empty() {
+                        return Err(Error::new(
+                            alias.span,
+                            format!(
+                                "generic type '{}' needs {} type arguments",
+                                name,
+                                alias.params.len()
+                            ),
+                        ));
+                    }
+                    seen.push(name.clone());
+                    let resolved = self.resolve_inner(&alias.ty, env, seen);
+                    seen.pop();
+                    return resolved;
+                }
+                if self.classes.contains_key(name) {
+                    return Ok(Ty::Class(name.clone()));
+                }
+                if self.enums.contains_key(name) {
+                    return Ok(Ty::Enum(name.clone()));
+                }
+                Err(Error::plain(format!(
+                    "unknown type '{name}'; declare it with `type {name} = ...`"
+                )))
+            }
+            Ty::Generic(name) => env
+                .get(name)
+                .cloned()
+                .ok_or_else(|| Error::plain(format!("unbound generic type parameter '{name}'"))),
+            Ty::Applied { name, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.resolve_inner(arg, env, seen))
+                    .collect::<Result<Vec<_>, _>>()?;
+                match name.as_str() {
+                    "Array" => {
+                        if args.len() != 1 {
+                            return Err(Error::plain("Array needs one type argument"));
+                        }
+                        return Ok(Ty::Array(Box::new(args[0].clone())));
+                    }
+                    "Map" | "Task" | "Promise" => {
+                        return Ok(Ty::Applied {
+                            name: name.clone(),
+                            args,
+                        });
+                    }
+                    _ => {}
+                }
+                let Some(alias) = self.aliases.get(name) else {
+                    return Err(Error::plain(format!("unknown generic type '{name}'")));
+                };
+                if alias.params.len() != args.len() {
+                    return Err(Error::new(
+                        alias.span,
+                        format!(
+                            "generic type '{}' needs {} type arguments, got {}",
+                            name,
+                            alias.params.len(),
+                            args.len()
+                        ),
+                    ));
+                }
+                let mut bound = env.clone();
+                for (param, arg) in alias.params.iter().zip(args) {
+                    bound.insert(param.clone(), arg);
+                }
+                self.resolve_inner(&alias.ty, &bound, seen)
+            }
+            Ty::Object(fields) => {
+                let mut resolved = Vec::with_capacity(fields.len());
+                let mut names = BTreeMap::new();
+                for field in fields {
+                    let field_ty = self.resolve_inner(&field.ty, env, seen)?;
+                    if let Some(existing) = names.get(&field.name) {
+                        let existing: &Field = existing;
+                        if existing.ty != field_ty || existing.optional != field.optional {
+                            return Err(Error::new(
+                                field.span,
+                                format!("conflicting duplicate field '{}'", field.name),
+                            ));
+                        }
+                    }
+                    names.insert(field.name.clone(), field.clone());
+                    resolved.push(Field {
+                        name: field.name.clone(),
+                        ty: field_ty,
+                        optional: field.optional,
+                        span: field.span,
+                    });
+                }
+                resolved.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(Ty::Object(resolved))
+            }
+            Ty::Array(element) => Ok(Ty::Array(Box::new(self.resolve_inner(element, env, seen)?))),
+            Ty::Intersection(parts) => {
+                let mut merged: BTreeMap<String, Field> = BTreeMap::new();
+                let mut any = false;
+                for part in parts {
+                    let part = self.resolve_inner(part, env, seen)?;
+                    any = true;
+                    match part {
+                        Ty::Object(fields) => {
+                            for field in fields {
+                                if let Some(existing) = merged.get(&field.name) {
+                                    if existing.ty != field.ty {
+                                        return Err(Error::new(
+                                            field.span,
+                                            format!(
+                                                "intersection gives field '{}' both {} and {}",
+                                                field.name,
+                                                existing.ty.name(),
+                                                field.ty.name()
+                                            ),
+                                        ));
+                                    }
+                                    // A field is optional only when every
+                                    // contributor marks it optional.
+                                    if !field.optional {
+                                        let mut required = existing.clone();
+                                        required.optional = false;
+                                        merged.insert(field.name.clone(), required);
+                                    }
+                                } else {
+                                    merged.insert(field.name.clone(), field);
+                                }
+                            }
+                        }
+                        other => {
+                            return Err(Error::plain(format!(
+                                "intersection operands must be object types, but one is {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                }
+                if !any {
+                    return Err(Error::plain("empty intersection type"));
+                }
+                Ok(Ty::Object(merged.into_values().collect()))
+            }
+            Ty::Union(parts) => {
+                let mut resolved = Vec::new();
+                let mut seen_types = BTreeSet::new();
+                for part in parts {
+                    let part = self.resolve_inner(part, env, seen)?;
+                    match part {
+                        Ty::Any => return Ok(Ty::Any),
+                        Ty::Union(inner) => {
+                            for item in inner {
+                                if seen_types.insert(item.name()) {
+                                    resolved.push(item);
+                                }
+                            }
+                        }
+                        other => {
+                            if seen_types.insert(other.name()) {
+                                resolved.push(other);
+                            }
+                        }
+                    }
+                }
+                if resolved.len() == 1 {
+                    Ok(resolved.pop().expect("one union member"))
+                } else {
+                    Ok(Ty::Union(resolved))
+                }
+            }
+            Ty::Function { params, ret } => Ok(Ty::Function {
+                params: params
+                    .iter()
+                    .map(|param| self.resolve_inner(param, env, seen))
+                    .collect::<Result<Vec<_>, _>>()?,
+                ret: Box::new(self.resolve_inner(ret, env, seen)?),
+            }),
+            primitive => Ok(primitive.clone()),
+        }
+    }
+
+    /// Resolve a list of fields into a canonical object type.
+    pub fn object(&self, fields: Vec<Field>) -> Result<Ty, Error> {
+        self.resolve(&Ty::Object(fields))
+    }
+
+    pub fn field(&self, ty: &Ty, name: &str) -> Option<(usize, Ty)> {
+        match ty {
+            Ty::Object(fields) => fields
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == name)
+                .map(|(index, field)| (index, field.ty.clone())),
+            Ty::Class(class_name) => self
+                .class_fields
+                .get(class_name)?
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == name)
+                .map(|(index, field)| (index, field.ty.clone())),
+            Ty::Enum(enum_name) => self
+                .enum_fields
+                .get(enum_name)?
+                .iter()
+                .enumerate()
+                .find(|(_, field)| field.name == name)
+                .map(|(index, field)| (index, field.ty.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn field_optional(&self, ty: &Ty, name: &str) -> Option<bool> {
+        match ty {
+            Ty::Object(fields) => fields
+                .iter()
+                .find(|field| field.name == name)
+                .map(|field| field.optional),
+            Ty::Class(class_name) => self.class_fields.get(class_name).map(|fields| {
+                fields
+                    .iter()
+                    .find(|field| field.name == name)
+                    .map(|field| field.optional)
+                    .unwrap_or(false)
+            }),
+            Ty::Enum(enum_name) => self
+                .enum_fields
+                .get(enum_name)
+                .map(|fields| fields.iter().any(|field| field.name == name)),
+            _ => None,
+        }
+    }
+
+    /// Check structural assignability and report a useful reason.
+    pub fn assignable(&self, from: &Ty, to: &Ty) -> Result<(), String> {
+        let from = self.resolve(from).map_err(|error| error.message)?;
+        let to = self.resolve(to).map_err(|error| error.message)?;
+        self.assignable_resolved(&from, &to)
+    }
+
+    fn assignable_resolved(&self, from: &Ty, to: &Ty) -> Result<(), String> {
+        if from == to || matches!(to, Ty::Any) || matches!(from, Ty::Any) {
+            return Ok(());
+        }
+        if let Ty::Union(to_parts) = to {
+            for part in to_parts {
+                if self.assignable_resolved(from, part).is_ok() {
+                    return Ok(());
+                }
+            }
+            return Err(format!("{} is not any of {}", from.name(), to.name()));
+        }
+        if let Ty::Union(from_parts) = from {
+            for part in from_parts {
+                self.assignable_resolved(part, to)?;
+            }
+            return Ok(());
+        }
+        match (from, to) {
+            (Ty::Object(from), Ty::Object(to)) => {
+                for expected in to {
+                    let Some(actual) = from.iter().find(|field| field.name == expected.name) else {
+                        if expected.optional {
+                            continue;
+                        }
+                        return Err(format!("missing field '{}'", expected.name));
+                    };
+                    if actual.optional && !expected.optional {
+                        return Err(format!("field '{}' may be undefined", expected.name));
+                    }
+                    self.assignable_resolved(&actual.ty, &expected.ty)
+                        .map_err(|reason| format!("field '{}': {reason}", expected.name))?;
+                }
+                Ok(())
+            }
+            // Arrays are invariant: the compiler does not rewrite every element
+            // when an array is assigned, so a narrower element type would make
+            // reads unsound.
+            (Ty::Array(_), Ty::Array(_)) => {
+                Err(format!("cannot assign {} to {}", from.name(), to.name()))
+            }
+            (Ty::Class(a), Ty::Class(b)) => {
+                if a == b {
+                    Ok(())
+                } else {
+                    Err(format!("cannot assign class {a} to class {b}"))
+                }
+            }
+            (Ty::Enum(a), Ty::Enum(b)) => {
+                if a == b {
+                    Ok(())
+                } else {
+                    Err(format!("cannot assign enum {a} to enum {b}"))
+                }
+            }
+            (Ty::Function { .. }, Ty::Function { .. }) => {
+                Err(format!("cannot assign {} to {}", from.name(), to.name()))
+            }
+            (Ty::Applied { name: a, args: aa }, Ty::Applied { name: b, args: ba }) => {
+                if a != b || aa.len() != ba.len() {
+                    return Err(format!("cannot assign {} to {}", from.name(), to.name()));
+                }
+                for (left, right) in aa.iter().zip(ba) {
+                    self.assignable_resolved(left, right)?;
+                }
+                Ok(())
+            }
+            (Ty::Null | Ty::Undefined, _) => {
+                Err(format!("cannot assign {} to {}", from.name(), to.name()))
+            }
+            _ => Err(format!("cannot assign {} to {}", from.name(), to.name())),
+        }
+    }
+
+    /// The common type of an array literal, or `any` when elements differ.
+    pub fn common_type(&self, values: &[Ty]) -> Ty {
+        let Some(first) = values.first() else {
+            return Ty::Any;
+        };
+        if values.iter().all(|value| value == first) {
+            first.clone()
+        } else {
+            Ty::Any
+        }
+    }
+
+    /// Bind a pattern's names to one type. Used by destructuring and `for...of`.
+    pub fn bind_pattern(patterns: &Pattern, ty: &Ty, out: &mut Vec<(String, Ty, Span)>) {
+        match patterns {
+            Pattern::Name(name, span) => out.push((name.clone(), ty.clone(), *span)),
+            Pattern::Object { fields, rest, .. } => {
+                if let Ty::Object(object_fields) = ty {
+                    for (name, pattern, span) in fields {
+                        if let Some(field) = object_fields.iter().find(|field| field.name == *name)
+                        {
+                            Self::bind_pattern(pattern, &field.ty, out);
+                        } else {
+                            out.push((name.clone(), Ty::Any, *span));
+                        }
+                    }
+                    if let Some(rest) = rest
+                        && let Pattern::Name(name, span) = rest.as_ref()
+                    {
+                        out.push((name.clone(), Ty::Any, *span));
+                    }
+                } else {
+                    for (_, pattern, _) in fields {
+                        Self::bind_pattern(pattern, &Ty::Any, out);
+                    }
+                    if let Some(rest) = rest
+                        && let Pattern::Name(name, span) = rest.as_ref()
+                    {
+                        out.push((name.clone(), Ty::Any, *span));
+                    }
+                }
+            }
+            Pattern::Array { elements, rest, .. } => {
+                let element_ty = match ty {
+                    Ty::Array(element) => (**element).clone(),
+                    _ => Ty::Any,
+                };
+                for pattern in elements {
+                    Self::bind_pattern(pattern, &element_ty, out);
+                }
+                if let Some(rest) = rest
+                    && let Pattern::Name(name, span) = rest.as_ref()
+                {
+                    out.push((name.clone(), Ty::Array(Box::new(element_ty)), *span));
+                }
+            }
+        }
+    }
+}
+
+fn merge_class_fields(
+    classes: &BTreeMap<String, ClassDecl>,
+    name: &str,
+    seen: &mut Vec<String>,
+) -> Result<Vec<Field>, Error> {
+    if seen.iter().any(|item| item == name) {
+        return Err(Error::plain(format!(
+            "recursive class inheritance at '{name}'"
+        )));
+    }
+    let class = classes
+        .get(name)
+        .ok_or_else(|| Error::plain(format!("unknown class '{name}'")))?;
+    seen.push(name.to_string());
+    let mut fields = if let Some(base) = &class.base {
+        merge_class_fields(classes, base, seen)?
+    } else {
+        Vec::new()
+    };
+    seen.pop();
+    for field in &class.fields {
+        if let Some(existing) = fields.iter().find(|existing| existing.name == field.name) {
+            return Err(Error::new(
+                field.span,
+                format!(
+                    "class '{name}' redeclares field '{}' from its base class ({})",
+                    field.name,
+                    existing.ty.name()
+                ),
+            ));
+        }
+        fields.push(Field {
+            name: field.name.clone(),
+            ty: field.ty.clone(),
+            optional: false,
+            span: field.span,
+        });
+    }
+    fields.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(fields)
+}

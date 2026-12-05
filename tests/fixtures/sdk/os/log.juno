@@ -1,0 +1,6 @@
+// os:log — developer console output.
+//
+// The runtime checks log.write. Production builds redact app payloads; this is
+// for diagnostics, not user-facing output.
+
+extern fn write(text: String) -> Unit;

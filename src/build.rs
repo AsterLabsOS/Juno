@@ -1,0 +1,385 @@
+//! Project layout, manifest validation, and package writing.
+
+use crate::ast::{Block, CallArg, Expr, Function, Param, Program, Span, Stmt};
+use crate::avm::manifest::{Manifest, parse as parse_manifest};
+use crate::avm::package;
+use crate::compilation::{self, CompiledModule};
+use crate::config::ProjectConfig;
+use crate::error::Error;
+use crate::sdk::{self, Sdk};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub struct BuildOptions {
+    pub sdk_root: PathBuf,
+    pub out: Option<PathBuf>,
+}
+
+pub struct BuildOutput {
+    pub package: PathBuf,
+    pub module_bytes: usize,
+    pub package_bytes: usize,
+    pub permissions: Vec<String>,
+}
+
+pub fn compile_source(source: &str, sdk: &Sdk) -> Result<CompiledModule, Error> {
+    compile_source_with_config(source, sdk, &ProjectConfig::default())
+}
+
+pub fn compile_source_with_config(
+    source: &str,
+    sdk: &Sdk,
+    config: &ProjectConfig,
+) -> Result<CompiledModule, Error> {
+    let program = crate::parser::parse_with_jsx(source, &config.jsx())?;
+    compilation::compile(&program, sdk, config)
+}
+
+/// Compile one source file and every relative user module it imports.
+pub fn compile_project(
+    entry: &Path,
+    sdk: &Sdk,
+    config: &ProjectConfig,
+) -> Result<CompiledModule, Error> {
+    let program = load_program(entry, config)?;
+    compilation::compile(&program, sdk, config)
+}
+
+fn load_program(entry: &Path, config: &ProjectConfig) -> Result<Program, Error> {
+    let mut merged = Program {
+        imports: Vec::new(),
+        types: Vec::new(),
+        functions: Vec::new(),
+        classes: Vec::new(),
+        enums: Vec::new(),
+    };
+    let mut visited = BTreeSet::new();
+    let mut parsed = BTreeMap::new();
+    visit_module(entry, config, &mut visited, &mut parsed, &mut merged)?;
+    Ok(merged)
+}
+
+fn visit_module(
+    path: &Path,
+    config: &ProjectConfig,
+    visited: &mut BTreeSet<PathBuf>,
+    parsed: &mut BTreeMap<PathBuf, Program>,
+    merged: &mut Program,
+) -> Result<(), Error> {
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| Error::plain(format!("cannot read module {}: {error}", path.display())))?;
+    if !visited.insert(canonical.clone()) {
+        return Ok(());
+    }
+    let source = fs::read_to_string(&canonical)
+        .map_err(|error| Error::plain(format!("cannot read {}: {error}", canonical.display())))?;
+    let mut program = crate::parser::parse_with_jsx(&source, &config.jsx()).map_err(|error| {
+        Error::at(
+            error.line,
+            error.column,
+            format!("{}: {}", canonical.display(), error.message),
+        )
+    })?;
+
+    let mut remove = Vec::new();
+    for (index, import) in program.imports.iter().enumerate() {
+        if !is_relative_module(&import.module) {
+            continue;
+        }
+        if import.namespace.is_some() && import.names.is_empty() {
+            return Err(Error::new(
+                import.span,
+                "namespace imports of user modules are not supported; use named imports",
+            ));
+        }
+        let child_path = resolve_module(&canonical, &import.module);
+        visit_module(&child_path, config, visited, parsed, merged)?;
+        let child = parsed.get(&child_path.canonicalize().map_err(|error| {
+            Error::plain(format!("cannot resolve {}: {error}", child_path.display()))
+        })?);
+        let child = child.ok_or_else(|| {
+            Error::new(
+                import.span,
+                format!(
+                    "cyclic user module import involving {}",
+                    child_path.display()
+                ),
+            )
+        })?;
+        for name in &import.names {
+            let function = child
+                .functions
+                .iter()
+                .find(|function| function.name == name.imported);
+            let class = child
+                .classes
+                .iter()
+                .any(|class| class.name == name.imported);
+            let enumeration = child
+                .enums
+                .iter()
+                .any(|enumeration| enumeration.name == name.imported);
+            let alias = child.types.iter().any(|alias| alias.name == name.imported);
+            if function.is_none() && !class && !enumeration && !alias {
+                return Err(Error::new(
+                    name.span,
+                    format!(
+                        "module '{}' does not declare '{}'",
+                        import.module, name.imported
+                    ),
+                ));
+            }
+            if name.local != name.imported {
+                if let Some(function) = function {
+                    if function.type_params.is_empty()
+                        && function.params.iter().all(|param| {
+                            !param.rest && param.default.is_none() && param.pattern.name().is_some()
+                        })
+                    {
+                        program
+                            .functions
+                            .push(alias_wrapper(&name.local, function, name.span));
+                    } else {
+                        return Err(Error::new(
+                            name.span,
+                            "cannot alias a generic, rest, default, or destructured function yet",
+                        ));
+                    }
+                } else {
+                    return Err(Error::new(
+                        name.span,
+                        "only functions can be re-exported under a different name",
+                    ));
+                }
+            }
+        }
+        remove.push(index);
+    }
+    for index in remove.into_iter().rev() {
+        program.imports.remove(index);
+    }
+
+    parsed.insert(canonical, program.clone());
+    merged.imports.extend(program.imports);
+    merged.types.extend(program.types);
+    merged.functions.extend(program.functions);
+    merged.classes.extend(program.classes);
+    merged.enums.extend(program.enums);
+    Ok(())
+}
+
+fn is_relative_module(module: &str) -> bool {
+    module.starts_with("./")
+        || module.starts_with("../")
+        || (module.ends_with(".juno") && !module.contains(':'))
+}
+
+fn resolve_module(importer: &Path, module: &str) -> PathBuf {
+    let base = importer.parent().unwrap_or_else(|| Path::new("."));
+    let mut path = base.join(module);
+    if path.extension().is_none() {
+        path.set_extension("juno");
+    }
+    path
+}
+
+fn alias_wrapper(local: &str, imported: &Function, span: Span) -> Function {
+    let args = imported
+        .params
+        .iter()
+        .map(|param| {
+            let name = param.pattern.name().expect("simple parameter");
+            CallArg::Value(Expr::Var(name.to_string(), param.span))
+        })
+        .collect::<Vec<_>>();
+    let call = Expr::Call {
+        callee: Box::new(Expr::Var(imported.name.clone(), span)),
+        args,
+        optional: false,
+        span,
+    };
+    let value = if imported.is_async {
+        Expr::Await {
+            value: Box::new(call),
+            span,
+        }
+    } else {
+        call
+    };
+    Function {
+        name: local.to_string(),
+        type_params: imported.type_params.clone(),
+        params: imported
+            .params
+            .iter()
+            .map(|param| Param {
+                pattern: param.pattern.clone(),
+                ty: param.ty.clone(),
+                default: None,
+                rest: false,
+                span: param.span,
+            })
+            .collect(),
+        ret: imported.ret.clone(),
+        body: Some(Block {
+            statements: vec![Stmt::Return {
+                value: Some(value),
+                span,
+            }],
+            span,
+        }),
+        exported: false,
+        external: false,
+        is_async: imported.is_async,
+        span,
+    }
+}
+
+pub fn source_path(project: &Path) -> Result<PathBuf, Error> {
+    let candidates = [
+        project.join("src").join("main.juno"),
+        project.join("src").join("app.juno"),
+        project.join("src").join("index.juno"),
+        project.join("app.juno"),
+        project.join("main.juno"),
+    ];
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::plain(format!(
+        "no source found in {}; expected src/main.juno, src/app.juno, or app.juno",
+        project.display()
+    )))
+}
+
+pub fn build_project(project: &Path, options: &BuildOptions) -> Result<BuildOutput, Error> {
+    let manifest_path = project.join("manifest.toml");
+    let manifest_text = fs::read_to_string(&manifest_path).map_err(|error| {
+        Error::plain(format!("cannot read {}: {error}", manifest_path.display()))
+    })?;
+    let manifest = parse_manifest(&manifest_text).map_err(|error| {
+        Error::at(
+            error.line,
+            0,
+            format!("{}: {}", manifest_path.display(), error.message),
+        )
+    })?;
+
+    let config = ProjectConfig::load(project)?;
+    let target = compilation::target::find(&config.target).ok_or_else(|| {
+        Error::plain(format!(
+            "unknown target '{}'; available targets: {}",
+            config.target,
+            compilation::target::TARGETS
+                .iter()
+                .map(|target| target.name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    if manifest.runtime != target.runtime {
+        return Err(Error::plain(format!(
+            "target '{}' produces {}, but the manifest declares runtime '{}'",
+            config.target, target.runtime, manifest.runtime
+        )));
+    }
+
+    let sdk = sdk::load(&options.sdk_root)?;
+    let source_file = source_path(project)?;
+    let compiled = compile_project(&source_file, &sdk, &config)?;
+    let (module_name, module_path) = validate_package(&manifest, &compiled)?;
+
+    let package = package::build(
+        &[
+            ("manifest.toml", manifest_text.as_bytes()),
+            (module_path.as_str(), compiled.module.as_slice()),
+        ],
+        true,
+    );
+
+    let package_path = options.out.clone().unwrap_or_else(|| {
+        project
+            .join("build")
+            .join(format!("{}.avmpkg", manifest.id))
+    });
+    if let Some(parent) = package_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            Error::plain(format!("cannot create {}: {error}", parent.display()))
+        })?;
+    }
+    fs::write(&package_path, &package).map_err(|error| {
+        Error::plain(format!("cannot write {}: {error}", package_path.display()))
+    })?;
+
+    let _ = module_name;
+    Ok(BuildOutput {
+        package: package_path,
+        module_bytes: compiled.module.len(),
+        package_bytes: package.len(),
+        permissions: compiled.permissions,
+    })
+}
+
+/// Build a package from in-memory inputs. Used by build scripts and tests.
+pub fn build_package(source: &str, manifest_text: &str, sdk_root: &Path) -> Result<Vec<u8>, Error> {
+    let sdk = sdk::load(sdk_root)?;
+    let config = ProjectConfig::default();
+    let compiled = compile_source_with_config(source, &sdk, &config)?;
+    let manifest =
+        parse_manifest(manifest_text).map_err(|error| Error::at(error.line, 0, error.message))?;
+    let (_, module_path) = validate_package(&manifest, &compiled)?;
+    Ok(package::build(
+        &[
+            ("manifest.toml", manifest_text.as_bytes()),
+            (module_path.as_str(), compiled.module.as_slice()),
+        ],
+        true,
+    ))
+}
+
+fn validate_package(
+    manifest: &Manifest,
+    compiled: &CompiledModule,
+) -> Result<(String, String), Error> {
+    if !compiled.exports.iter().any(|export| export == "main") {
+        return Err(Error::plain(
+            "compiled module does not export `main`; add `export function main() { ... }`",
+        ));
+    }
+    let (module_name, export_name) = manifest
+        .entry
+        .split_once('.')
+        .ok_or_else(|| Error::plain("manifest entry must be module.export"))?;
+    if !compiled.exports.iter().any(|export| export == export_name) {
+        return Err(Error::plain(format!(
+            "manifest entry '{}' names an export the module does not provide",
+            manifest.entry
+        )));
+    }
+    if module_name.is_empty()
+        || !module_name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err(Error::plain("manifest entry module name is invalid"));
+    }
+
+    for permission in &compiled.permissions {
+        if !manifest
+            .permissions
+            .iter()
+            .any(|declared| &declared.kind == permission)
+        {
+            return Err(Error::plain(format!(
+                "the app calls a {permission} capability but the manifest does not declare it; add a [[permissions]] entry with kind = \"{permission}\""
+            )));
+        }
+    }
+
+    let module_path = format!("modules/{module_name}.avmb");
+    Ok((module_name.to_string(), module_path))
+}

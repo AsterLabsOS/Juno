@@ -1,0 +1,5 @@
+// os:clock — coarse monotonic time.
+//
+// The runtime checks clock.coarse. Fine-grained timing is not exposed to apps.
+
+extern fn coarse_ms() -> Long;

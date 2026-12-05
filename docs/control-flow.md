@@ -1,0 +1,132 @@
+# Control Flow
+
+## `if` / `else`
+
+```juno
+if (ready) {
+  draw();
+} else if (waiting) {
+  wait();
+} else {
+  fail();
+}
+```
+
+Parentheses around the condition are optional. Conditions must be `boolean`;
+there is no implicit truthiness.
+
+## `while`
+
+```juno
+while (i < 10) {
+  i = i + 1;
+}
+```
+
+## `do...while`
+
+```juno
+do {
+  i = i + 1;
+} while (i < 10);
+```
+
+The body always runs at least once. `continue` jumps to the condition check.
+
+## `for`
+
+```juno
+for (let i = 0; i < 10; i = i + 1) {
+  total = total + i;
+}
+```
+
+All three header parts are optional:
+
+```juno
+for (;;) {
+  break;
+}
+```
+
+## `for...of`
+
+```juno
+for (const value of values) {
+  total = total + value;
+}
+```
+
+Arrays yield elements. Strings yield UTF-8 bytes as `number`. Maps yield a
+two-element array `[key, value]`:
+
+```juno
+for (const [key, value] of map) {
+  write(key);
+  write(value);
+}
+```
+
+The binding may be a destructuring pattern.
+
+## `switch`
+
+```juno
+switch (value) {
+  case 1:
+    return "one";
+  case 2:
+    return "two";
+  default:
+    return "other";
+}
+```
+
+Switch cases fall through unless they `break`, `return`, `throw`, or the switch
+ends. Use `match` for no-fallthrough arms.
+
+## `match`
+
+```juno
+match (status) {
+  case "ready": {
+    start();
+  }
+  case "waiting": {
+    wait();
+  }
+  default: {
+    fail();
+  }
+}
+```
+
+`match` accepts `:` or `=>` after an arm. An `=>` arm may be a block or a single
+statement. Each arm jumps to the end; `break` is not required. Matching is value
+equality, not a full pattern-matching engine.
+
+## `break` and `continue`
+
+`break` leaves the innermost loop or switch. `continue` continues the innermost
+loop. Switch has its own break target but does not capture `continue`.
+
+## `throw` / `try` / `catch` / `finally`
+
+```juno
+try {
+  risky();
+} catch (error) {
+  write("failed");
+} finally {
+  cleanup();
+}
+```
+
+`throw value` raises a value. `catch` binds the thrown value. `finally` runs at
+the end of the normal and caught paths. A return or break that leaves a `try`
+while a `finally` is active does not currently run the finally block; keep
+cleanup in the normal control flow until that VM feature is extended.
+
+## Blocks
+
+A block introduces a scope. Consecutive statements execute in order.

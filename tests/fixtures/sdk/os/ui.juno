@@ -1,0 +1,12 @@
+// os:ui — the app window content surface.
+//
+// Every call is a capability import served by the compositor. The runtime
+// checks ui.window before the host sees the call.
+
+extern fn width() -> Int;
+extern fn height() -> Int;
+extern fn clear(color: Int) -> Unit;
+extern fn fill_rect(x: Int, y: Int, width: Int, height: Int, color: Int) -> Unit;
+extern fn fill_round_rect(x: Int, y: Int, width: Int, height: Int, radius: Int, color: Int) -> Unit;
+extern fn text(x: Int, y: Int, scale: Int, color: Int, text: String) -> Unit;
+extern fn present() -> Unit;

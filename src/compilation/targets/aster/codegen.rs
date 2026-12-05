@@ -1,0 +1,4435 @@
+//! Lowering Juno to verified AVM1 bytecode for the Aster target.
+//!
+//! The target compiles structural objects to AVM structs with a canonical field
+//! order. Values are managed references; the language has no pointer,
+//! allocation, or free syntax. The Aster VM owns the heap and its collector.
+
+use crate::ast::{
+    ArrayEntry, BinaryOp, Block, CallArg, CatchClause, ClassDecl, Expr, Field, Function,
+    ObjectEntry, Param, Pattern, Program, Span, Stmt, SwitchCase, TemplatePart, Ty, UnaryOp,
+    UpdateOp,
+};
+use crate::avm::abi::{self, HostResult};
+use crate::avm::asm::{Assembler, ModuleBuilder};
+use crate::avm::format::Type;
+use crate::avm::isa::Op;
+use crate::error::Error;
+use crate::sdk::{Interface, Sdk, SdkFunction};
+use crate::types::TypeTable;
+use std::collections::{BTreeMap, BTreeSet};
+
+const REGISTER_COUNT: u16 = 64;
+const LOCAL_BASE: u8 = 16;
+const LOCAL_END: u8 = 32;
+const TEMP_BASE: u8 = 32;
+const TEMP_COUNT: u8 = 32;
+const PAGE_SIZE: usize = 4096;
+
+#[derive(Clone, Debug)]
+pub struct CompiledModule {
+    pub module: Vec<u8>,
+    pub exports: Vec<String>,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ResolvedImport {
+    interface: String,
+    method: String,
+    params: Vec<Ty>,
+    ret: Ty,
+    permission: Option<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+struct FunctionInfo {
+    index: u32,
+    params: Vec<Ty>,
+    required: usize,
+    rest: bool,
+    ret: Ty,
+    is_async: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ClosureInfo {
+    function_index: u32,
+    params: Vec<Param>,
+    ret: Ty,
+    body: Block,
+    is_async: bool,
+    captures: Vec<String>,
+    capture_types: BTreeMap<String, Ty>,
+    compiled: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MethodInfo {
+    index: u32,
+    params: Vec<Ty>,
+    required: usize,
+    rest: bool,
+    ret: Ty,
+}
+
+#[derive(Clone, Debug)]
+struct ClassInfo {
+    fields: Vec<Field>,
+    constructor: Option<Function>,
+    new_function: u32,
+    new_params: Vec<Ty>,
+    new_required: usize,
+    new_rest: bool,
+    methods: BTreeMap<String, MethodInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct VariantInfo {
+    ordinal: i32,
+    payload: Vec<Ty>,
+}
+
+#[derive(Clone, Debug)]
+struct EnumInfo {
+    name: String,
+    variants: BTreeMap<String, VariantInfo>,
+    all_simple: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ThunkInfo {
+    index: u32,
+    params: Vec<Ty>,
+    ret: Ty,
+    import: usize,
+}
+
+enum CallTarget {
+    Local(FunctionInfo),
+    Import(usize),
+    Method {
+        info: MethodInfo,
+        object: Expr,
+    },
+    Closure {
+        callee: Expr,
+        params: Vec<Ty>,
+        ret: Ty,
+        is_async: bool,
+    },
+    MapMethod {
+        object: Expr,
+        method: String,
+        args: Vec<CallArg>,
+    },
+    EnumConstruct {
+        enum_name: String,
+        variant: String,
+        args: Vec<CallArg>,
+    },
+}
+
+pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
+    let types = TypeTable::new(program)?;
+    for alias in &program.types {
+        if alias.params.is_empty() {
+            types.resolve(&Ty::Named(alias.name.clone()))?;
+        } else {
+            let env = generic_env(&alias.params);
+            types.resolve_with(&alias.ty, &env)?;
+        }
+    }
+
+    let mut builder = ModuleBuilder::new();
+    let mut functions: BTreeMap<String, FunctionInfo> = BTreeMap::new();
+
+    for function in &program.functions {
+        if function.external {
+            return Err(Error::new(
+                function.span,
+                "extern functions are only allowed in SDK files",
+            ));
+        }
+        if functions.contains_key(&function.name) {
+            return Err(Error::new(
+                function.span,
+                format!("duplicate function '{}'", function.name),
+            ));
+        }
+        let env = generic_env(&function.type_params);
+        let params = resolve_params(&types, &function.params, &env)?;
+        let ret = types.resolve_with(&function.ret, &env)?;
+        let signature = builder.type_function(&avm_types(&params), avm_result(&ret));
+        let index = builder.function(signature, REGISTER_COUNT);
+        functions.insert(
+            function.name.clone(),
+            FunctionInfo {
+                index,
+                params,
+                required: required_params(&function.params),
+                rest: function
+                    .params
+                    .last()
+                    .map(|param| param.rest)
+                    .unwrap_or(false),
+                ret,
+                is_async: function.is_async,
+            },
+        );
+    }
+
+    let main = functions
+        .get("main")
+        .ok_or_else(|| Error::plain("missing `function main` entry point"))?;
+    let main_function = program
+        .functions
+        .iter()
+        .find(|function| function.name == "main")
+        .expect("main function exists");
+    if !main_function.exported {
+        return Err(Error::new(main_function.span, "`main` must be exported"));
+    }
+    if !main.params.is_empty() {
+        return Err(Error::new(
+            main_function.span,
+            "`main` must not take parameters",
+        ));
+    }
+    if main.ret != Ty::Int {
+        return Err(Error::new(
+            main_function.span,
+            "`main` must return `number` so it matches the AVM entry signature",
+        ));
+    }
+    if main.is_async {
+        return Err(Error::new(
+            main_function.span,
+            "`main` cannot be async; the AVM entry point is synchronous",
+        ));
+    }
+
+    let mut ctx = ModuleContext {
+        builder,
+        imports: ImportTable::default(),
+        data: DataPool::default(),
+        structs: BTreeMap::new(),
+        closures: BTreeMap::new(),
+        classes: BTreeMap::new(),
+        enums: BTreeMap::new(),
+        thunks: Vec::new(),
+        import_thunks: BTreeMap::new(),
+    };
+
+    register_enums(&mut ctx, program, &types)?;
+    register_classes(&mut ctx, program, &types)?;
+
+    let mut boxed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for function in &program.functions {
+        if let Some(body) = &function.body {
+            plan_closures(
+                &format!("fn:{}", function.name),
+                &function.params,
+                body,
+                false,
+                &mut ctx.closures,
+                &mut boxed,
+            )?;
+        }
+    }
+    for class in &program.classes {
+        if let Some(constructor) = &class.constructor
+            && let Some(body) = &constructor.body
+        {
+            plan_closures(
+                &format!("class:{}:new", class.name),
+                &constructor.params,
+                body,
+                false,
+                &mut ctx.closures,
+                &mut boxed,
+            )?;
+        }
+        for method in &class.methods {
+            if let Some(body) = &method.body {
+                plan_closures(
+                    &format!("class:{}:{}", class.name, method.name),
+                    &method.params,
+                    body,
+                    true,
+                    &mut ctx.closures,
+                    &mut boxed,
+                )?;
+            }
+        }
+    }
+
+    // Register closure function signatures after capture planning.
+    let closure_ids: Vec<usize> = ctx.closures.keys().copied().collect();
+    for id in closure_ids {
+        let info = ctx.closures.get(&id).expect("closure").clone();
+        let env = BTreeMap::new();
+        let params = resolve_params(&types, &info.params, &env)?;
+        let ret = if info.ret == Ty::Any {
+            Ty::Any
+        } else {
+            types.resolve(&info.ret)?
+        };
+        let mut signature_params = vec![Ty::Array(Box::new(Ty::Any))];
+        signature_params.extend(params);
+        let signature = ctx
+            .builder
+            .type_function(&avm_types(&signature_params), avm_result(&ret));
+        let index = ctx.builder.function(signature, REGISTER_COUNT);
+        if let Some(info) = ctx.closures.get_mut(&id) {
+            info.function_index = index;
+        }
+    }
+
+    ctx.register_imports(program, sdk, &types)?;
+
+    for function in &program.functions {
+        let info = functions[&function.name].clone();
+        let body = function
+            .body
+            .as_ref()
+            .ok_or_else(|| Error::new(function.span, "missing function body"))?;
+        let boxed = boxed
+            .get(&format!("fn:{}", function.name))
+            .cloned()
+            .unwrap_or_default();
+        let (code, index) = {
+            let mut compiler = FnCompiler::new(
+                &mut ctx,
+                &functions,
+                sdk,
+                &types,
+                info.ret.clone(),
+                boxed,
+                generic_env(&function.type_params),
+                0,
+                function.is_async,
+            );
+            compiler.compile_parameters(&function.params)?;
+            compiler.compile_block(body)?;
+            compiler.emit_default_return(function.span)?;
+            (compiler.asm.finish().0, info.index)
+        };
+        ctx.builder.code(index, code);
+    }
+
+    compile_classes(&mut ctx, program, &functions, sdk, &types, &boxed)?;
+    compile_closures(&mut ctx, &functions, sdk, &types, &boxed)?;
+    compile_thunks(&mut ctx, &types)?;
+
+    let data = std::mem::take(&mut ctx.data).finish();
+    let initial_pages = data.len().div_ceil(PAGE_SIZE).max(1) as u32;
+    let max_pages = initial_pages.max(4);
+    ctx.builder.memory(initial_pages, max_pages);
+    ctx.builder.data(data);
+
+    let mut exports = Vec::new();
+    for function in &program.functions {
+        if function.exported {
+            ctx.builder
+                .export(&function.name, functions[&function.name].index);
+            exports.push(function.name.clone());
+        }
+    }
+
+    let mut permissions = BTreeSet::new();
+    for import in &ctx.imports.entries {
+        if let Some(permission) = import.permission {
+            permissions.insert(permission.to_string());
+        }
+    }
+
+    Ok(CompiledModule {
+        module: ctx.builder.build(),
+        exports,
+        permissions: permissions.into_iter().collect(),
+    })
+}
+
+fn generic_env(params: &[String]) -> BTreeMap<String, Ty> {
+    params
+        .iter()
+        .map(|param| (param.clone(), Ty::Any))
+        .collect()
+}
+
+fn resolve_params(
+    types: &TypeTable,
+    params: &[Param],
+    env: &BTreeMap<String, Ty>,
+) -> Result<Vec<Ty>, Error> {
+    params
+        .iter()
+        .map(|param| {
+            let declared = types.resolve_with(&param.ty, env)?;
+            let ty = if param.rest {
+                match declared {
+                    Ty::Array(_) => declared,
+                    other => Ty::Array(Box::new(other)),
+                }
+            } else {
+                declared
+            };
+            Ok(ty)
+        })
+        .collect()
+}
+
+fn required_params(params: &[Param]) -> usize {
+    params
+        .iter()
+        .take_while(|param| !param.rest && param.default.is_none())
+        .count()
+}
+
+fn register_enums(
+    ctx: &mut ModuleContext,
+    program: &Program,
+    types: &TypeTable,
+) -> Result<(), Error> {
+    for enumeration in &program.enums {
+        let all_simple = enumeration
+            .variants
+            .iter()
+            .all(|variant| variant.payload.is_empty());
+        let mut variants = BTreeMap::new();
+        for (ordinal, variant) in enumeration.variants.iter().enumerate() {
+            let payload = variant
+                .payload
+                .iter()
+                .map(|ty| types.resolve(ty))
+                .collect::<Result<Vec<_>, _>>()?;
+            variants.insert(
+                variant.name.clone(),
+                VariantInfo {
+                    ordinal: ordinal as i32,
+                    payload,
+                },
+            );
+        }
+        ctx.enums.insert(
+            enumeration.name.clone(),
+            EnumInfo {
+                name: enumeration.name.clone(),
+                variants,
+                all_simple,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn register_classes(
+    ctx: &mut ModuleContext,
+    program: &Program,
+    types: &TypeTable,
+) -> Result<(), Error> {
+    let mut pending: Vec<&ClassDecl> = program.classes.iter().collect();
+    let mut built: BTreeSet<String> = BTreeSet::new();
+    while !pending.is_empty() {
+        let mut progress = false;
+        let mut index = 0;
+        while index < pending.len() {
+            let class = pending[index];
+            let ready = class
+                .base
+                .as_ref()
+                .map(|base| built.contains(base))
+                .unwrap_or(true);
+            if !ready {
+                index += 1;
+                continue;
+            }
+            build_class(ctx, class, types)?;
+            built.insert(class.name.clone());
+            pending.remove(index);
+            progress = true;
+        }
+        if !progress {
+            return Err(Error::plain("cyclic class inheritance"));
+        }
+    }
+    Ok(())
+}
+
+fn build_class(ctx: &mut ModuleContext, class: &ClassDecl, types: &TypeTable) -> Result<(), Error> {
+    let env = generic_env(&class.type_params);
+    let fields = types
+        .class_fields(&class.name)
+        .ok_or_else(|| Error::new(class.span, format!("unknown class '{}'", class.name)))?
+        .iter()
+        .map(|field| {
+            Ok(Field {
+                name: field.name.clone(),
+                ty: types.resolve_with(&field.ty, &env)?,
+                optional: false,
+                span: field.span,
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+
+    let (new_params, new_required, new_rest) = if let Some(constructor) = &class.constructor {
+        (
+            resolve_params(types, &constructor.params, &env)?,
+            required_params(&constructor.params),
+            constructor
+                .params
+                .last()
+                .map(|param| param.rest)
+                .unwrap_or(false),
+        )
+    } else {
+        (Vec::new(), 0, false)
+    };
+    let new_signature = ctx
+        .builder
+        .type_function(&avm_types(&new_params), Some(Type::AnyRef));
+    let new_function = ctx.builder.function(new_signature, REGISTER_COUNT);
+
+    let mut methods = BTreeMap::new();
+    if let Some(base) = &class.base
+        && let Some(base_info) = ctx.classes.get(base)
+    {
+        methods = base_info.methods.clone();
+    }
+    for method in &class.methods {
+        let params = resolve_params(types, &method.params, &env)?;
+        let ret = types.resolve_with(&method.ret, &env)?;
+        let mut signature_params = vec![Ty::Class(class.name.clone())];
+        signature_params.extend(params.clone());
+        let signature = ctx
+            .builder
+            .type_function(&avm_types(&signature_params), avm_result(&ret));
+        let index = ctx.builder.function(signature, REGISTER_COUNT);
+        methods.insert(
+            method.name.clone(),
+            MethodInfo {
+                index,
+                params,
+                required: required_params(&method.params),
+                rest: method
+                    .params
+                    .last()
+                    .map(|param| param.rest)
+                    .unwrap_or(false),
+                ret,
+            },
+        );
+    }
+
+    ctx.classes.insert(
+        class.name.clone(),
+        ClassInfo {
+            fields,
+            constructor: class.constructor.clone(),
+            new_function,
+            new_params,
+            new_required,
+            new_rest,
+            methods,
+        },
+    );
+    Ok(())
+}
+
+fn compile_classes(
+    ctx: &mut ModuleContext,
+    program: &Program,
+    functions: &BTreeMap<String, FunctionInfo>,
+    sdk: &Sdk,
+    types: &TypeTable,
+    boxed: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), Error> {
+    for class in &program.classes {
+        let info = ctx.classes[&class.name].clone();
+        let key = format!("class:{}:new", class.name);
+        let boxed_names = boxed.get(&key).cloned().unwrap_or_default();
+        let (code, index) = {
+            let mut compiler = FnCompiler::new(
+                ctx,
+                functions,
+                sdk,
+                types,
+                Ty::Class(class.name.clone()),
+                boxed_names,
+                generic_env(&class.type_params),
+                0,
+                false,
+            );
+            compiler.compile_class_new(&info, class)?;
+            (compiler.asm.finish().0, info.new_function)
+        };
+        ctx.builder.code(index, code);
+
+        for method in &class.methods {
+            let method_info = info.methods[&method.name].clone();
+            let key = format!("class:{}:{}", class.name, method.name);
+            let boxed_names = boxed.get(&key).cloned().unwrap_or_default();
+            let (code, index) = {
+                let mut compiler = FnCompiler::new(
+                    ctx,
+                    functions,
+                    sdk,
+                    types,
+                    method_info.ret.clone(),
+                    boxed_names,
+                    generic_env(&class.type_params),
+                    1,
+                    method.is_async,
+                );
+                compiler.compile_method(&method_info, method, &class.name)?;
+                (compiler.asm.finish().0, method_info.index)
+            };
+            ctx.builder.code(index, code);
+        }
+    }
+    Ok(())
+}
+
+fn compile_closures(
+    ctx: &mut ModuleContext,
+    functions: &BTreeMap<String, FunctionInfo>,
+    sdk: &Sdk,
+    types: &TypeTable,
+    boxed: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), Error> {
+    loop {
+        let pending: Vec<usize> = ctx
+            .closures
+            .iter()
+            .filter(|(_, info)| !info.compiled && !info.capture_types.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        // Closures with no captures are ready immediately too.
+        let mut ready = pending;
+        if ready.is_empty() {
+            ready = ctx
+                .closures
+                .iter()
+                .filter(|(_, info)| !info.compiled)
+                .map(|(id, _)| *id)
+                .collect();
+        }
+        if ready.is_empty() {
+            break;
+        }
+        for id in ready {
+            let info = ctx.closures[&id].clone();
+            if info.compiled {
+                continue;
+            }
+            let key = format!("closure:{id}");
+            let boxed_names = boxed.get(&key).cloned().unwrap_or_default();
+            let (code, index) = {
+                let mut compiler = FnCompiler::new(
+                    ctx,
+                    functions,
+                    sdk,
+                    types,
+                    if info.ret == Ty::Any {
+                        Ty::Any
+                    } else {
+                        types.resolve(&info.ret)?
+                    },
+                    boxed_names,
+                    BTreeMap::new(),
+                    1,
+                    info.is_async,
+                );
+                compiler.compile_closure(&info)?;
+                (compiler.asm.finish().0, info.function_index)
+            };
+            ctx.builder.code(index, code);
+            if let Some(info) = ctx.closures.get_mut(&id) {
+                info.compiled = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compile_thunks(ctx: &mut ModuleContext, types: &TypeTable) -> Result<(), Error> {
+    let thunks = std::mem::take(&mut ctx.thunks);
+    for thunk in thunks {
+        let mut asm = Assembler::new();
+        for index in 0..thunk.params.len() {
+            asm.reg(Op::Mov, (index + 1) as u8, index as u8);
+        }
+        asm.call_import(thunk.import as u32, thunk.params.len() as u8);
+        if thunk.ret.is_unit() {
+            asm.ret();
+        } else {
+            asm.reg(Op::Mov, 0, 0);
+            asm.ret();
+        }
+        let code = asm.finish().0;
+        ctx.builder.code(thunk.index, code);
+        let _ = types;
+    }
+    Ok(())
+}
+
+// ---- closure planning ---------------------------------------------------
+
+fn plan_closures(
+    key: &str,
+    params: &[Param],
+    body: &Block,
+    has_this: bool,
+    closures: &mut BTreeMap<usize, ClosureInfo>,
+    boxed: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), Error> {
+    let mut scopes = Vec::new();
+    let mut root = BTreeSet::new();
+    if has_this {
+        root.insert("this".to_string());
+    }
+    for param in params {
+        pattern_names(&param.pattern, &mut root);
+    }
+    scopes.push(root);
+    free_block(body, &mut scopes, closures, boxed, key);
+    Ok(())
+}
+
+fn pattern_names(pattern: &Pattern, out: &mut BTreeSet<String>) {
+    match pattern {
+        Pattern::Name(name, _) => {
+            out.insert(name.clone());
+        }
+        Pattern::Object { fields, rest, .. } => {
+            for (_, pattern, _) in fields {
+                pattern_names(pattern, out);
+            }
+            if let Some(rest) = rest {
+                pattern_names(rest, out);
+            }
+        }
+        Pattern::Array { elements, rest, .. } => {
+            for pattern in elements {
+                pattern_names(pattern, out);
+            }
+            if let Some(rest) = rest {
+                pattern_names(rest, out);
+            }
+        }
+    }
+}
+
+fn bound_in(scopes: &[BTreeSet<String>], name: &str) -> bool {
+    scopes.iter().rev().any(|scope| scope.contains(name))
+}
+
+fn free_block(
+    block: &Block,
+    scopes: &mut Vec<BTreeSet<String>>,
+    closures: &mut BTreeMap<usize, ClosureInfo>,
+    boxed: &mut BTreeMap<String, BTreeSet<String>>,
+    key: &str,
+) -> BTreeSet<String> {
+    scopes.push(BTreeSet::new());
+    let mut free = BTreeSet::new();
+    for statement in &block.statements {
+        free.extend(free_stmt(statement, scopes, closures, boxed, key));
+    }
+    scopes.pop();
+    free
+}
+
+fn free_stmt(
+    statement: &Stmt,
+    scopes: &mut Vec<BTreeSet<String>>,
+    closures: &mut BTreeMap<usize, ClosureInfo>,
+    boxed: &mut BTreeMap<String, BTreeSet<String>>,
+    key: &str,
+) -> BTreeSet<String> {
+    let mut free = BTreeSet::new();
+    match statement {
+        Stmt::Let { pattern, value, .. } => {
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+            let mut names = BTreeSet::new();
+            pattern_names(pattern, &mut names);
+            if let Some(scope) = scopes.last_mut() {
+                scope.extend(names);
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            free.extend(free_expr(target, scopes, closures, boxed, key));
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+        }
+        Stmt::CompoundAssign { target, value, .. } => {
+            free.extend(free_expr(target, scopes, closures, boxed, key));
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+        }
+        Stmt::Expr(expression) => {
+            free.extend(free_expr(expression, scopes, closures, boxed, key));
+        }
+        Stmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            free.extend(free_expr(condition, scopes, closures, boxed, key));
+            free.extend(free_block(then_block, scopes, closures, boxed, key));
+            if let Some(else_block) = else_block {
+                free.extend(free_block(else_block, scopes, closures, boxed, key));
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            scopes.push(BTreeSet::new());
+            free.extend(free_expr(condition, scopes, closures, boxed, key));
+            free.extend(free_block(body, scopes, closures, boxed, key));
+            scopes.pop();
+        }
+        Stmt::DoWhile {
+            body, condition, ..
+        } => {
+            scopes.push(BTreeSet::new());
+            free.extend(free_block(body, scopes, closures, boxed, key));
+            free.extend(free_expr(condition, scopes, closures, boxed, key));
+            scopes.pop();
+        }
+        Stmt::For {
+            init,
+            condition,
+            update,
+            body,
+            ..
+        } => {
+            scopes.push(BTreeSet::new());
+            if let Some(init) = init {
+                free.extend(free_stmt(init, scopes, closures, boxed, key));
+            }
+            if let Some(condition) = condition {
+                free.extend(free_expr(condition, scopes, closures, boxed, key));
+            }
+            if let Some(update) = update {
+                free.extend(free_stmt(update, scopes, closures, boxed, key));
+            }
+            free.extend(free_block(body, scopes, closures, boxed, key));
+            scopes.pop();
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            scopes.push(BTreeSet::new());
+            free.extend(free_expr(iterable, scopes, closures, boxed, key));
+            let mut names = BTreeSet::new();
+            pattern_names(pattern, &mut names);
+            if let Some(scope) = scopes.last_mut() {
+                scope.extend(names);
+            }
+            free.extend(free_block(body, scopes, closures, boxed, key));
+            scopes.pop();
+        }
+        Stmt::Switch {
+            value,
+            cases,
+            default,
+            ..
+        } => {
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+            for case in cases {
+                free.extend(free_expr(&case.value, scopes, closures, boxed, key));
+                free.extend(free_block(&case.body, scopes, closures, boxed, key));
+            }
+            if let Some(default) = default {
+                free.extend(free_block(default, scopes, closures, boxed, key));
+            }
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(value) = value {
+                free.extend(free_expr(value, scopes, closures, boxed, key));
+            }
+        }
+        Stmt::Throw { value, .. } => {
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+        }
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            free.extend(free_block(body, scopes, closures, boxed, key));
+            if let Some(catch) = catch {
+                scopes.push(BTreeSet::new());
+                let mut names = BTreeSet::new();
+                pattern_names(&catch.pattern, &mut names);
+                if let Some(scope) = scopes.last_mut() {
+                    scope.extend(names);
+                }
+                free.extend(free_block(&catch.body, scopes, closures, boxed, key));
+                scopes.pop();
+            }
+            if let Some(finally) = finally {
+                free.extend(free_block(finally, scopes, closures, boxed, key));
+            }
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
+    }
+    free
+}
+
+fn free_expr(
+    expression: &Expr,
+    scopes: &mut Vec<BTreeSet<String>>,
+    closures: &mut BTreeMap<usize, ClosureInfo>,
+    boxed: &mut BTreeMap<String, BTreeSet<String>>,
+    key: &str,
+) -> BTreeSet<String> {
+    let mut free = BTreeSet::new();
+    match expression {
+        Expr::Var(name, _) => {
+            free.insert(name.clone());
+        }
+        Expr::Template(parts, _) => {
+            for part in parts {
+                if let TemplatePart::Expr(expression) = part {
+                    free.extend(free_expr(expression, scopes, closures, boxed, key));
+                }
+            }
+        }
+        Expr::Array(entries, _) => {
+            for entry in entries {
+                match entry {
+                    ArrayEntry::Value(expression) | ArrayEntry::Spread(expression, _) => {
+                        free.extend(free_expr(expression, scopes, closures, boxed, key));
+                    }
+                }
+            }
+        }
+        Expr::Object(entries, _) => {
+            for entry in entries {
+                match entry {
+                    ObjectEntry::Field { value, .. } | ObjectEntry::Spread { value, .. } => {
+                        free.extend(free_expr(value, scopes, closures, boxed, key));
+                    }
+                }
+            }
+        }
+        Expr::Member { object, .. } | Expr::OptionalMember { object, .. } => {
+            free.extend(free_expr(object, scopes, closures, boxed, key));
+        }
+        Expr::Index { object, index, .. } | Expr::OptionalIndex { object, index, .. } => {
+            free.extend(free_expr(object, scopes, closures, boxed, key));
+            free.extend(free_expr(index, scopes, closures, boxed, key));
+        }
+        Expr::Call { callee, args, .. } => {
+            free.extend(free_expr(callee, scopes, closures, boxed, key));
+            for arg in args {
+                match arg {
+                    CallArg::Value(expression) | CallArg::Spread(expression, _) => {
+                        free.extend(free_expr(expression, scopes, closures, boxed, key));
+                    }
+                }
+            }
+        }
+        Expr::New { callee, args, .. } => {
+            free.extend(free_expr(callee, scopes, closures, boxed, key));
+            for arg in args {
+                match arg {
+                    CallArg::Value(expression) | CallArg::Spread(expression, _) => {
+                        free.extend(free_expr(expression, scopes, closures, boxed, key));
+                    }
+                }
+            }
+        }
+        Expr::Ternary {
+            condition,
+            then_value,
+            else_value,
+            ..
+        } => {
+            free.extend(free_expr(condition, scopes, closures, boxed, key));
+            free.extend(free_expr(then_value, scopes, closures, boxed, key));
+            free.extend(free_expr(else_value, scopes, closures, boxed, key));
+        }
+        Expr::Closure {
+            id,
+            params,
+            body,
+            ret,
+            is_async,
+            ..
+        } => {
+            let mut inner = Vec::new();
+            let mut root = BTreeSet::new();
+            for param in params {
+                pattern_names(&param.pattern, &mut root);
+            }
+            inner.push(root);
+            let closure_key = format!("closure:{id}");
+            let inner_free = free_block(body, &mut inner, closures, boxed, &closure_key);
+            let captures: Vec<String> = inner_free
+                .iter()
+                .filter(|name| bound_in(scopes, name))
+                .cloned()
+                .collect();
+            if let Some(set) = boxed.get_mut(key) {
+                set.extend(captures.iter().cloned());
+            } else {
+                boxed.insert(key.to_string(), captures.iter().cloned().collect());
+            }
+            closures.insert(
+                *id,
+                ClosureInfo {
+                    function_index: 0,
+                    params: params.clone(),
+                    ret: ret.clone(),
+                    body: body.clone(),
+                    is_async: *is_async,
+                    captures: captures.clone(),
+                    capture_types: BTreeMap::new(),
+                    compiled: false,
+                },
+            );
+            free.extend(captures);
+        }
+        Expr::Await { value, .. } => {
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+        }
+        Expr::Unary { value, .. } => {
+            free.extend(free_expr(value, scopes, closures, boxed, key));
+        }
+        Expr::Update { target, .. } => {
+            free.extend(free_expr(target, scopes, closures, boxed, key));
+        }
+        Expr::Binary { left, right, .. } => {
+            free.extend(free_expr(left, scopes, closures, boxed, key));
+            free.extend(free_expr(right, scopes, closures, boxed, key));
+        }
+        Expr::JsxTag { .. }
+        | Expr::Int(..)
+        | Expr::Long(..)
+        | Expr::Float(..)
+        | Expr::Bool(..)
+        | Expr::Str(..)
+        | Expr::Null(..)
+        | Expr::Undefined(..) => {}
+    }
+    free
+}
+
+// ---- module context -----------------------------------------------------
+
+struct ModuleContext {
+    builder: ModuleBuilder,
+    imports: ImportTable,
+    data: DataPool,
+    structs: BTreeMap<usize, u32>,
+    closures: BTreeMap<usize, ClosureInfo>,
+    classes: BTreeMap<String, ClassInfo>,
+    enums: BTreeMap<String, EnumInfo>,
+    thunks: Vec<ThunkInfo>,
+    import_thunks: BTreeMap<usize, u32>,
+}
+
+impl ModuleContext {
+    fn register_imports(
+        &mut self,
+        program: &Program,
+        sdk: &Sdk,
+        types: &TypeTable,
+    ) -> Result<(), Error> {
+        let ModuleContext {
+            builder, imports, ..
+        } = self;
+        imports.register_program(builder, sdk, types, program)
+    }
+
+    #[allow(dead_code)]
+    fn resolve_call(
+        &mut self,
+        sdk: &Sdk,
+        types: &TypeTable,
+        functions: &BTreeMap<String, FunctionInfo>,
+        callee: &Expr,
+    ) -> Result<CallTarget, Error> {
+        let ModuleContext {
+            builder, imports, ..
+        } = self;
+        imports.resolve_call(builder, sdk, types, functions, callee)
+    }
+
+    fn struct_type(&mut self, fields: usize) -> Result<u32, Error> {
+        if fields > 63 {
+            return Err(Error::plain(format!(
+                "an object has {fields} fields; AVM1 supports at most 63"
+            )));
+        }
+        if let Some(index) = self.structs.get(&fields) {
+            return Ok(*index);
+        }
+        let index = self.builder.type_struct(&vec![Type::AnyRef; fields]);
+        self.structs.insert(fields, index);
+        Ok(index)
+    }
+
+    fn import_thunk(&mut self, types: &TypeTable, index: usize) -> u32 {
+        if let Some(existing) = self.import_thunks.get(&index) {
+            return *existing;
+        }
+        let entry = self.imports.entry(index).clone();
+        let signature = self
+            .builder
+            .type_function(&avm_types(&entry.params), avm_result(&entry.ret));
+        let thunk_index = self.builder.function(signature, REGISTER_COUNT);
+        self.import_thunks.insert(index, thunk_index);
+        self.thunks.push(ThunkInfo {
+            index: thunk_index,
+            params: entry.params,
+            ret: entry.ret,
+            import: index,
+        });
+        let _ = types;
+        thunk_index
+    }
+}
+
+#[derive(Default)]
+struct ImportTable {
+    named: BTreeMap<String, usize>,
+    namespaces: BTreeMap<String, String>,
+    by_key: BTreeMap<(String, String), usize>,
+    linker: BTreeMap<String, usize>,
+    entries: Vec<ResolvedImport>,
+}
+
+impl ImportTable {
+    fn register_program(
+        &mut self,
+        builder: &mut ModuleBuilder,
+        sdk: &Sdk,
+        types: &TypeTable,
+        program: &Program,
+    ) -> Result<(), Error> {
+        for import in &program.imports {
+            if import.module.starts_with("./") || import.module.starts_with("../") {
+                continue;
+            }
+            let interface = sdk.interface(&import.module).ok_or_else(|| {
+                Error::new(
+                    import.span,
+                    format!("unknown SDK module '{}'", import.module),
+                )
+            })?;
+            if let Some(namespace) = &import.namespace {
+                self.namespaces
+                    .insert(namespace.clone(), import.module.clone());
+            }
+            for name in &import.names {
+                let function = interface.functions.get(&name.imported).ok_or_else(|| {
+                    Error::new(
+                        import.span,
+                        format!(
+                            "module '{}' has no function '{}'; run `juno sdk` to list the API",
+                            import.module, name.imported
+                        ),
+                    )
+                })?;
+                let (params, ret, permission) =
+                    resolve_sdk_function(interface, function, types, import.span)?;
+                let entry = ResolvedImport {
+                    interface: interface.interface.clone(),
+                    method: function.name.clone(),
+                    params,
+                    ret,
+                    permission,
+                };
+                let index = self.add(builder, entry)?;
+                if self.named.insert(name.local.clone(), index).is_some() {
+                    return Err(Error::new(
+                        name.span,
+                        format!("duplicate imported name '{}'", name.local),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, builder: &mut ModuleBuilder, import: ResolvedImport) -> Result<usize, Error> {
+        let key = (import.interface.clone(), import.method.clone());
+        if let Some(index) = self.by_key.get(&key) {
+            let existing = &self.entries[*index];
+            if existing.params != import.params || existing.ret != import.ret {
+                return Err(Error::plain(format!(
+                    "host import {}::{} has conflicting signatures",
+                    import.interface, import.method
+                )));
+            }
+            return Ok(*index);
+        }
+        let signature = builder.type_function(&avm_types(&import.params), avm_result(&import.ret));
+        let index = builder.import(&import.interface, &import.method, signature, 1) as usize;
+        self.entries.push(import);
+        self.by_key.insert(key, index);
+        Ok(index)
+    }
+
+    #[allow(dead_code)]
+    fn resolve_call(
+        &mut self,
+        builder: &mut ModuleBuilder,
+        sdk: &Sdk,
+        types: &TypeTable,
+        functions: &BTreeMap<String, FunctionInfo>,
+        callee: &Expr,
+    ) -> Result<CallTarget, Error> {
+        let span = callee.span();
+        let path =
+            callee_path(callee).ok_or_else(|| Error::new(span, "unsupported call target"))?;
+        match path.as_slice() {
+            [name] => {
+                if functions.contains_key(name) {
+                    return Ok(CallTarget::Local(functions[name].clone()));
+                }
+                if let Some(index) = self.named.get(name) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if let Some(index) = self.linker.get(name) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if abi::resolve_linker(name).is_some() {
+                    let index = self.add_linker(builder, name)?;
+                    return Ok(CallTarget::Import(index));
+                }
+                Err(Error::new(span, format!("unknown function '{name}'")))
+            }
+            [namespace, method] => {
+                if let Some(module) = self.namespaces.get(namespace).cloned() {
+                    let index =
+                        self.resolve_interface_call(builder, sdk, types, &module, method, span)?;
+                    return Ok(CallTarget::Import(index));
+                }
+                let full = format!("{namespace}.{method}");
+                if let Some(index) = self.linker.get(&full) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if abi::resolve_linker(&full).is_some() {
+                    let index = self.add_linker(builder, &full)?;
+                    return Ok(CallTarget::Import(index));
+                }
+                Err(Error::new(
+                    span,
+                    format!("unknown function '{full}' or unimported namespace '{namespace}'"),
+                ))
+            }
+            _ => {
+                let full = path.join(".");
+                if let Some(index) = self.linker.get(&full) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if abi::resolve_linker(&full).is_some() {
+                    let index = self.add_linker(builder, &full)?;
+                    return Ok(CallTarget::Import(index));
+                }
+                Err(Error::new(span, format!("unknown function '{full}'")))
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn resolve_interface_call(
+        &mut self,
+        builder: &mut ModuleBuilder,
+        sdk: &Sdk,
+        types: &TypeTable,
+        module: &str,
+        method: &str,
+        span: Span,
+    ) -> Result<usize, Error> {
+        let interface = sdk
+            .interface(module)
+            .ok_or_else(|| Error::new(span, format!("unknown SDK module '{module}'")))?;
+        let function = interface.functions.get(method).ok_or_else(|| {
+            Error::new(
+                span,
+                format!(
+                    "module '{module}' has no function '{method}'; run `juno sdk` to list the API"
+                ),
+            )
+        })?;
+        let (params, ret, permission) = resolve_sdk_function(interface, function, types, span)?;
+        let entry = ResolvedImport {
+            interface: interface.interface.clone(),
+            method: function.name.clone(),
+            params,
+            ret,
+            permission,
+        };
+        self.add(builder, entry)
+    }
+
+    #[allow(dead_code)]
+    fn add_linker(&mut self, builder: &mut ModuleBuilder, path: &str) -> Result<usize, Error> {
+        let symbol = abi::resolve_linker(path)
+            .ok_or_else(|| Error::plain(format!("the Aster target does not provide '{path}'")))?;
+        let entry = ResolvedImport {
+            interface: symbol.interface.to_string(),
+            method: symbol.method.to_string(),
+            params: vec![Ty::Any; symbol.params],
+            ret: host_result_ty(symbol.result),
+            permission: symbol.permission,
+        };
+        let index = self.add(builder, entry)?;
+        self.linker.insert(path.to_string(), index);
+        Ok(index)
+    }
+
+    fn entry(&self, index: usize) -> &ResolvedImport {
+        &self.entries[index]
+    }
+}
+
+fn resolve_sdk_function(
+    interface: &Interface,
+    function: &SdkFunction,
+    types: &TypeTable,
+    span: Span,
+) -> Result<(Vec<Ty>, Ty, Option<&'static str>), Error> {
+    let spec = abi::resolve(&interface.interface, &function.name).ok_or_else(|| {
+        Error::new(
+            span,
+            format!(
+                "SDK entry {}.{} is not backed by the Aster VM; refusing to expose an unenforced capability",
+                interface.interface, function.name
+            ),
+        )
+    })?;
+    if spec.params != function.params.len() {
+        return Err(Error::new(
+            span,
+            format!(
+                "SDK signature for {}.{} has {} parameters but the VM expects {}",
+                interface.interface,
+                function.name,
+                function.params.len(),
+                spec.params
+            ),
+        ));
+    }
+    let params = function
+        .params
+        .iter()
+        .map(|ty| types.resolve(ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let ret = types.resolve(&function.ret)?;
+    let expected = host_result_ty(spec.result);
+    if ret != expected {
+        return Err(Error::new(
+            span,
+            format!(
+                "SDK return type for {}.{} is {}, but the VM returns {}",
+                interface.interface,
+                function.name,
+                ret.name(),
+                expected.name()
+            ),
+        ));
+    }
+    Ok((params, ret, spec.permission))
+}
+
+fn host_result_ty(result: HostResult) -> Ty {
+    match result {
+        HostResult::Unit => Ty::Unit,
+        HostResult::I32 => Ty::Int,
+        HostResult::I64 => Ty::Long,
+        HostResult::Bool => Ty::Bool,
+        HostResult::String => Ty::String,
+        HostResult::AnyRef => Ty::Any,
+    }
+}
+
+fn callee_path(expression: &Expr) -> Option<Vec<String>> {
+    match expression {
+        Expr::Var(name, _) => Some(vec![name.clone()]),
+        Expr::Member { object, name, .. } | Expr::OptionalMember { object, name, .. } => {
+            let mut path = callee_path(object)?;
+            path.push(name.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn avm_type(ty: &Ty) -> Type {
+    match ty {
+        Ty::Int => Type::I32,
+        Ty::Long => Type::I64,
+        Ty::Float => Type::F64,
+        Ty::Bool => Type::Bool,
+        Ty::String => Type::String,
+        Ty::Unit => Type::Unit,
+        Ty::Undefined => Type::Unit,
+        Ty::Null | Ty::Any | Ty::Named(_) | Ty::Class(_) | Ty::Enum(_) | Ty::Generic(_) => {
+            Type::AnyRef
+        }
+        Ty::Applied { .. }
+        | Ty::Object(_)
+        | Ty::Array(_)
+        | Ty::Intersection(_)
+        | Ty::Union(_)
+        | Ty::Function { .. } => Type::AnyRef,
+    }
+}
+
+fn avm_types(values: &[Ty]) -> Vec<Type> {
+    values.iter().map(avm_type).collect()
+}
+
+fn avm_result(ty: &Ty) -> Option<Type> {
+    if ty.is_unit() {
+        None
+    } else {
+        Some(avm_type(ty))
+    }
+}
+
+#[derive(Default)]
+struct DataPool {
+    bytes: Vec<u8>,
+    interned: BTreeMap<String, (u32, u32)>,
+}
+
+impl DataPool {
+    fn intern(&mut self, text: &str) -> (u32, u32) {
+        if let Some(existing) = self.interned.get(text) {
+            return *existing;
+        }
+        let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(text.as_bytes());
+        let value = (offset, text.len() as u32);
+        self.interned.insert(text.to_string(), value);
+        value
+    }
+
+    fn finish(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+// ---- function compiler --------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Var {
+    reg: u8,
+    ty: Ty,
+    mutable: bool,
+    boxed: bool,
+}
+
+enum PreparedTarget {
+    Var(Var),
+    Member { object: u8, index: u16, ty: Ty },
+    Array { object: u8, index: u8, ty: Ty },
+    Map { object: u8, key: u8, ty: Ty },
+}
+
+impl PreparedTarget {
+    fn ty(&self) -> &Ty {
+        match self {
+            Self::Var(var) => &var.ty,
+            Self::Member { ty, .. } | Self::Array { ty, .. } | Self::Map { ty, .. } => ty,
+        }
+    }
+}
+
+struct FnCompiler<'a> {
+    asm: Assembler,
+    ctx: &'a mut ModuleContext,
+    functions: &'a BTreeMap<String, FunctionInfo>,
+    sdk: &'a Sdk,
+    types: &'a TypeTable,
+    scopes: Vec<BTreeMap<String, Var>>,
+    next_local: u8,
+    temps: u8,
+    labels: u32,
+    breaks: Vec<String>,
+    continues: Vec<String>,
+    ret: Ty,
+    boxed: BTreeSet<String>,
+    env: BTreeMap<String, Ty>,
+    arg_offset: u8,
+    is_async: bool,
+}
+
+impl<'a> FnCompiler<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ctx: &'a mut ModuleContext,
+        functions: &'a BTreeMap<String, FunctionInfo>,
+        sdk: &'a Sdk,
+        types: &'a TypeTable,
+        ret: Ty,
+        boxed: BTreeSet<String>,
+        env: BTreeMap<String, Ty>,
+        arg_offset: u8,
+        is_async: bool,
+    ) -> Self {
+        Self {
+            asm: Assembler::new(),
+            ctx,
+            functions,
+            sdk,
+            types,
+            scopes: Vec::new(),
+            next_local: LOCAL_BASE,
+            temps: 0,
+            labels: 0,
+            breaks: Vec::new(),
+            continues: Vec::new(),
+            ret,
+            boxed,
+            env,
+            arg_offset,
+            is_async,
+        }
+    }
+
+    fn resolve(&self, ty: &Ty) -> Result<Ty, Error> {
+        self.types.resolve_with(ty, &self.env)
+    }
+
+    fn compile_block(&mut self, block: &Block) -> Result<(), Error> {
+        self.scopes.push(BTreeMap::new());
+        let mark = self.next_local;
+        for statement in &block.statements {
+            self.compile_statement(statement)?;
+        }
+        self.scopes.pop();
+        self.next_local = mark;
+        Ok(())
+    }
+
+    fn compile_statement(&mut self, statement: &Stmt) -> Result<(), Error> {
+        let mark = self.temps;
+        let result = self.compile_statement_inner(statement);
+        self.temps = mark;
+        result
+    }
+
+    fn compile_statement_inner(&mut self, statement: &Stmt) -> Result<(), Error> {
+        match statement {
+            Stmt::Let {
+                pattern,
+                mutable,
+                ty,
+                value,
+                span,
+            } => {
+                let (reg, actual) = self.expression(value)?;
+                let target_ty = if let Some(declared) = ty {
+                    let declared = self.resolve(declared)?;
+                    self.check_assign(&actual, &declared, *span, "variable initializer")?;
+                    declared
+                } else {
+                    actual.clone()
+                };
+                let reg = self.coerce(reg, &actual, &target_ty)?;
+                self.bind_pattern(pattern, &target_ty, reg, *mutable)?;
+                Ok(())
+            }
+            Stmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                let mut prepared = self.prepare_target(target)?;
+                let (reg, actual) = self.expression(value)?;
+                let expected = prepared.ty().clone();
+                self.check_assign(&actual, &expected, *span, "assignment")?;
+                let reg = self.coerce(reg, &actual, &expected)?;
+                self.write_prepared(&mut prepared, reg)?;
+                Ok(())
+            }
+            Stmt::CompoundAssign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                let mut prepared = self.prepare_target(target)?;
+                let (current, current_ty) = self.read_prepared(&prepared)?;
+                let (right, right_ty) = self.expression(value)?;
+                let mark = self.temps;
+                let dest = self.alloc_temp()?;
+                let result_ty =
+                    self.binary(*op, &current_ty, &right_ty, dest, current, right, *span)?;
+                let result = self.coerce(dest, &result_ty, prepared.ty())?;
+                self.write_prepared(&mut prepared, result)?;
+                self.temps = mark;
+                Ok(())
+            }
+            Stmt::Expr(expression) => {
+                self.expression(expression)?;
+                Ok(())
+            }
+            Stmt::If {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                let (condition_reg, condition_ty) = self.expression(condition)?;
+                self.expect_type(&condition_ty, &Ty::Bool, condition.span(), "if condition")?;
+                let else_label = self.fresh_label("if_else");
+                let end_label = self.fresh_label("if_end");
+                self.asm.br_if_not(condition_reg, &else_label);
+                self.compile_block(then_block)?;
+                if else_block.is_some() {
+                    self.asm.jump(&end_label);
+                }
+                self.asm.label(&else_label);
+                if let Some(else_block) = else_block {
+                    self.compile_block(else_block)?;
+                    self.asm.label(&end_label);
+                }
+                Ok(())
+            }
+            Stmt::While {
+                condition, body, ..
+            } => {
+                let start = self.fresh_label("while_start");
+                let end = self.fresh_label("while_end");
+                self.asm.label(&start);
+                let (condition_reg, condition_ty) = self.expression(condition)?;
+                self.expect_type(
+                    &condition_ty,
+                    &Ty::Bool,
+                    condition.span(),
+                    "while condition",
+                )?;
+                self.asm.br_if_not(condition_reg, &end);
+                self.breaks.push(end.clone());
+                self.continues.push(start.clone());
+                let result = self.compile_block(body);
+                self.breaks.pop();
+                self.continues.pop();
+                result?;
+                self.asm.jump(&start);
+                self.asm.label(&end);
+                Ok(())
+            }
+            Stmt::DoWhile {
+                body, condition, ..
+            } => {
+                let start = self.fresh_label("do_start");
+                let check = self.fresh_label("do_check");
+                let end = self.fresh_label("do_end");
+                self.asm.label(&start);
+                self.breaks.push(end.clone());
+                self.continues.push(check.clone());
+                let result = self.compile_block(body);
+                self.breaks.pop();
+                self.continues.pop();
+                result?;
+                self.asm.label(&check);
+                let (condition_reg, condition_ty) = self.expression(condition)?;
+                self.expect_type(
+                    &condition_ty,
+                    &Ty::Bool,
+                    condition.span(),
+                    "do...while condition",
+                )?;
+                self.asm.br_if(condition_reg, &start);
+                self.asm.label(&end);
+                Ok(())
+            }
+            Stmt::For {
+                init,
+                condition,
+                update,
+                body,
+                ..
+            } => {
+                self.scopes.push(BTreeMap::new());
+                let local_mark = self.next_local;
+                if let Some(init) = init {
+                    self.compile_statement(init)?;
+                }
+                let start = self.fresh_label("for_start");
+                let update_label = self.fresh_label("for_update");
+                let end = self.fresh_label("for_end");
+                self.asm.label(&start);
+                if let Some(condition) = condition {
+                    let (condition_reg, condition_ty) = self.expression(condition)?;
+                    self.expect_type(&condition_ty, &Ty::Bool, condition.span(), "for condition")?;
+                    self.asm.br_if_not(condition_reg, &end);
+                }
+                self.breaks.push(end.clone());
+                self.continues.push(update_label.clone());
+                let result = self.compile_block(body);
+                self.breaks.pop();
+                self.continues.pop();
+                result?;
+                self.asm.label(&update_label);
+                if let Some(update) = update {
+                    self.compile_statement(update)?;
+                }
+                self.asm.jump(&start);
+                self.asm.label(&end);
+                self.scopes.pop();
+                self.next_local = local_mark;
+                Ok(())
+            }
+            Stmt::ForOf {
+                pattern,
+                iterable,
+                body,
+                mutable,
+                ..
+            } => self.compile_for_of(pattern, iterable, body, *mutable),
+            Stmt::Switch {
+                value,
+                cases,
+                default,
+                fallthrough,
+                ..
+            } => self.compile_switch(value, cases, default.as_ref(), *fallthrough),
+            Stmt::Return { value, span } => {
+                let ret = self.ret.clone();
+                match (value, &ret) {
+                    (None, Ty::Unit) => {}
+                    (None, expected) => {
+                        return Err(Error::new(
+                            *span,
+                            format!("missing return value; function returns {}", expected.name()),
+                        ));
+                    }
+                    (Some(value), expected) => {
+                        let (reg, actual) = self.expression(value)?;
+                        self.check_assign(&actual, expected, *span, "return value")?;
+                        let reg = self.coerce(reg, &actual, expected)?;
+                        self.asm.reg(Op::Mov, 0, reg);
+                    }
+                }
+                self.asm.ret();
+                Ok(())
+            }
+            Stmt::Break { span } => {
+                let label = self
+                    .breaks
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| Error::new(*span, "`break` outside a loop or switch"))?;
+                self.asm.jump(&label);
+                Ok(())
+            }
+            Stmt::Continue { span } => {
+                let label = self
+                    .continues
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| Error::new(*span, "`continue` outside a loop"))?;
+                self.asm.jump(&label);
+                Ok(())
+            }
+            Stmt::Throw { value, .. } => {
+                let (reg, _ty) = self.expression(value)?;
+                self.asm.throw(reg);
+                self.asm.trap(0);
+                Ok(())
+            }
+            Stmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => self.compile_try(body, catch.as_ref(), finally.as_ref()),
+        }
+    }
+
+    fn compile_for_of(
+        &mut self,
+        pattern: &Pattern,
+        iterable: &Expr,
+        body: &Block,
+        mutable: bool,
+    ) -> Result<(), Error> {
+        let (iterable_reg, iterable_ty) = self.expression(iterable)?;
+        let iterable_ty = self.resolve(&iterable_ty)?;
+        self.scopes.push(BTreeMap::new());
+        let local_mark = self.next_local;
+        let iterable_local = self.alloc_local()?;
+        self.asm.reg(Op::Mov, iterable_local, iterable_reg);
+        let index_local = self.alloc_local()?;
+        self.asm.const_i32(index_local, 0);
+        let length_local = self.alloc_local()?;
+
+        let element_ty = match &iterable_ty {
+            Ty::Array(element) => {
+                self.asm.array_len(length_local, iterable_local);
+                (**element).clone()
+            }
+            Ty::Applied { name, args } if name == "Map" => {
+                self.asm.map_len(length_local, iterable_local);
+                let key = args.first().cloned().unwrap_or(Ty::Any);
+                let value = args.get(1).cloned().unwrap_or(Ty::Any);
+                Ty::Array(Box::new(Ty::Union(vec![key, value])))
+            }
+            Ty::String => {
+                self.asm.string_len(length_local, iterable_local);
+                Ty::Int
+            }
+            other => {
+                return Err(Error::plain(format!(
+                    "`for...of` cannot iterate {}",
+                    other.name()
+                )));
+            }
+        };
+        let start = self.fresh_label("forof_start");
+        let end = self.fresh_label("forof_end");
+        self.asm.label(&start);
+        let condition = self.alloc_temp()?;
+        self.asm
+            .reg3(Op::I32LtS, condition, index_local, length_local);
+        self.asm.br_if_not(condition, &end);
+        let element = self.alloc_temp()?;
+        match &iterable_ty {
+            Ty::Array(_) => self.asm.array_get(element, iterable_local, index_local),
+            Ty::Applied { name, .. } if name == "Map" => {
+                let key = self.alloc_temp()?;
+                let value = self.alloc_temp()?;
+                self.asm.map_key_at(key, iterable_local, index_local);
+                self.asm.map_value_at(value, iterable_local, index_local);
+                let array_type = self.ctx.struct_type(2)?;
+                let _ = array_type;
+                let length = self.alloc_temp()?;
+                self.asm.const_i32(length, 2);
+                self.asm.array_new(element, length, 0);
+                let zero = self.alloc_temp()?;
+                self.asm.const_i32(zero, 0);
+                self.asm.array_set(element, zero, key);
+                let one = self.alloc_temp()?;
+                self.asm.const_i32(one, 1);
+                self.asm.array_set(element, one, value);
+            }
+            Ty::String => self
+                .asm
+                .reg3(Op::StringByteAt, element, iterable_local, index_local),
+            _ => unreachable!(),
+        }
+        self.scopes.push(BTreeMap::new());
+        self.bind_pattern(pattern, &element_ty, element, mutable)?;
+        self.breaks.push(end.clone());
+        self.continues.push(start.clone());
+        let result = self.compile_block(body);
+        self.breaks.pop();
+        self.continues.pop();
+        result?;
+        self.scopes.pop();
+        let one = self.alloc_temp()?;
+        self.asm.const_i32(one, 1);
+        self.asm.reg3(Op::I32Add, index_local, index_local, one);
+        self.asm.jump(&start);
+        self.asm.label(&end);
+        self.scopes.pop();
+        self.next_local = local_mark;
+        Ok(())
+    }
+
+    fn compile_switch(
+        &mut self,
+        value: &Expr,
+        cases: &[SwitchCase],
+        default: Option<&Block>,
+        fallthrough: bool,
+    ) -> Result<(), Error> {
+        let (value_reg, value_ty) = self.expression(value)?;
+        let value_local = self.alloc_local()?;
+        self.asm.reg(Op::Mov, value_local, value_reg);
+        let end = self.fresh_label("switch_end");
+        let labels: Vec<String> = cases
+            .iter()
+            .map(|_| self.fresh_label("switch_case"))
+            .collect();
+        let default_label = self.fresh_label("switch_default");
+        for (case, label) in cases.iter().zip(&labels) {
+            let (case_reg, case_ty) = self.expression(&case.value)?;
+            let mark = self.temps;
+            let equal = self.alloc_temp()?;
+            self.binary(
+                BinaryOp::Eq,
+                &value_ty,
+                &case_ty,
+                equal,
+                value_local,
+                case_reg,
+                case.span,
+            )?;
+            self.asm.br_if(equal, label);
+            self.temps = mark;
+        }
+        if default.is_some() {
+            self.asm.jump(&default_label);
+        } else {
+            self.asm.jump(&end);
+        }
+        self.breaks.push(end.clone());
+        for (case, label) in cases.iter().zip(&labels) {
+            self.asm.label(label);
+            self.compile_block(&case.body)?;
+            if !fallthrough {
+                self.asm.jump(&end);
+            }
+        }
+        if let Some(default) = default {
+            self.asm.label(&default_label);
+            self.compile_block(default)?;
+        }
+        self.breaks.pop();
+        self.asm.label(&end);
+        Ok(())
+    }
+
+    fn compile_try(
+        &mut self,
+        body: &Block,
+        catch: Option<&CatchClause>,
+        finally: Option<&Block>,
+    ) -> Result<(), Error> {
+        let handler = self.fresh_label("catch");
+        let after = self.fresh_label("after_try");
+        self.asm.push_handler(&handler);
+        self.compile_block(body)?;
+        self.asm.pop_handler();
+        self.asm.jump(&after);
+        self.asm.label(&handler);
+        if let Some(catch) = catch {
+            let value = self.alloc_temp()?;
+            self.asm.catch_value(value);
+            self.scopes.push(BTreeMap::new());
+            self.bind_pattern(&catch.pattern, &Ty::Any, value, false)?;
+            self.compile_block(&catch.body)?;
+            self.scopes.pop();
+        } else {
+            self.asm.label(&after);
+            if let Some(finally) = finally {
+                self.compile_block(finally)?;
+            }
+            let value = self.alloc_temp()?;
+            self.asm.catch_value(value);
+            self.asm.throw(value);
+            self.asm.trap(0);
+            return Ok(());
+        }
+        self.asm.label(&after);
+        if let Some(finally) = finally {
+            self.compile_block(finally)?;
+        }
+        Ok(())
+    }
+
+    // ---- expressions -----------------------------------------------------
+
+    fn expression(&mut self, expression: &Expr) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let result = self.expression_inner(expression)?;
+        debug_assert_eq!(self.temps, mark + 1, "expression must leave one temp");
+        Ok(result)
+    }
+
+    fn expression_inner(&mut self, expression: &Expr) -> Result<(u8, Ty), Error> {
+        match expression {
+            Expr::Int(value, span) => {
+                let reg = self.alloc_temp()?;
+                if *value < i32::MIN as i64 || *value > u32::MAX as i64 {
+                    return Err(Error::new(
+                        *span,
+                        "integer literal does not fit a 32-bit number; add `L` for long",
+                    ));
+                }
+                let value = if *value < 0 {
+                    *value as i32
+                } else {
+                    (*value as u32) as i32
+                };
+                self.asm.const_i32(reg, value);
+                Ok((reg, Ty::Int))
+            }
+            Expr::Long(value, _) => {
+                let reg = self.alloc_temp()?;
+                self.asm.const_i64(reg, *value);
+                Ok((reg, Ty::Long))
+            }
+            Expr::Float(value, _) => {
+                let reg = self.alloc_temp()?;
+                self.asm.const_f64(reg, *value);
+                Ok((reg, Ty::Float))
+            }
+            Expr::Bool(value, _) => {
+                let reg = self.alloc_temp()?;
+                self.const_bool(reg, *value)?;
+                Ok((reg, Ty::Bool))
+            }
+            Expr::Str(value, _) => {
+                let reg = self.string_literal(value)?;
+                Ok((reg, Ty::String))
+            }
+            Expr::Null(_) => {
+                let reg = self.alloc_temp()?;
+                self.asm.const_null(reg);
+                Ok((reg, Ty::Null))
+            }
+            Expr::Undefined(_) => {
+                let reg = self.alloc_temp()?;
+                self.asm.const_unit(reg);
+                Ok((reg, Ty::Undefined))
+            }
+            Expr::Var(name, span) => self.variable_value(name, *span),
+            Expr::Template(parts, _) => self.template(parts),
+            Expr::Array(entries, _) => self.array_literal(entries),
+            Expr::Object(entries, span) => self.object_literal(entries, *span),
+            Expr::Member { object, name, span } => self.member(object, name, *span, false),
+            Expr::OptionalMember { object, name, span } => self.member(object, name, *span, true),
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => self.index(object, index, *span, false),
+            Expr::OptionalIndex {
+                object,
+                index,
+                span,
+            } => self.index(object, index, *span, true),
+            Expr::Call {
+                callee,
+                args,
+                optional,
+                span,
+            } => self.call(callee, args, *optional, *span),
+            Expr::New {
+                callee,
+                args,
+                type_args,
+                span,
+            } => self.new_expression(callee, args, type_args, *span),
+            Expr::JsxTag { name, span } => self.jsx_tag(name, *span),
+            Expr::Ternary {
+                condition,
+                then_value,
+                else_value,
+                ..
+            } => self.ternary(condition, then_value, else_value),
+            Expr::Closure { id, .. } => self.closure(*id),
+            Expr::Await { value, span } => {
+                if !self.is_async {
+                    return Err(Error::new(
+                        *span,
+                        "`await` is only allowed inside an async function",
+                    ));
+                }
+                let mark = self.temps;
+                let dest = self.alloc_temp()?;
+                let (reg, ty) = self.expression(value)?;
+                self.asm.await_value(dest, reg);
+                let resolved = match ty {
+                    Ty::Applied { name, args } if name == "Task" || name == "Promise" => {
+                        args.first().cloned().unwrap_or(Ty::Any)
+                    }
+                    other => other,
+                };
+                let _ = span;
+                self.temps = mark + 1;
+                Ok((dest, resolved))
+            }
+            Expr::Unary { op, value, span } => self.unary(*op, value, *span),
+            Expr::Update {
+                target,
+                op,
+                prefix,
+                span,
+            } => self.update(target, *op, *prefix, *span),
+            Expr::Binary {
+                op,
+                left,
+                right,
+                span,
+            } => {
+                if *op == BinaryOp::Nullish {
+                    return self.nullish(left, right);
+                }
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    return self.logical(*op, left, right, *span);
+                }
+                let mark = self.temps;
+                let dest = self.alloc_temp()?;
+                let (left_reg, left_ty) = self.expression(left)?;
+                let (right_reg, right_ty) = self.expression(right)?;
+                let ty = self.binary(*op, &left_ty, &right_ty, dest, left_reg, right_reg, *span)?;
+                self.temps = mark + 1;
+                Ok((dest, ty))
+            }
+        }
+    }
+
+    fn variable_value(&mut self, name: &str, span: Span) -> Result<(u8, Ty), Error> {
+        if let Some(var) = self.lookup_optional(name) {
+            return self.read_var(&var);
+        }
+        if name == "this" {
+            return Err(Error::new(span, "`this` is not available here"));
+        }
+        if let Some(function) = self.functions.get(name) {
+            let reg = self.alloc_temp()?;
+            self.asm.ref_func(reg, function.index);
+            return Ok((
+                reg,
+                Ty::Function {
+                    params: function.params.clone(),
+                    ret: Box::new(function.ret.clone()),
+                },
+            ));
+        }
+        if let Some(index) = self.ctx.imports.named.get(name).copied() {
+            let reg = self.alloc_temp()?;
+            let thunk = self.ctx.import_thunk(self.types, index);
+            self.asm.ref_func(reg, thunk);
+            let entry = self.ctx.imports.entry(index);
+            return Ok((
+                reg,
+                Ty::Function {
+                    params: entry.params.clone(),
+                    ret: Box::new(entry.ret.clone()),
+                },
+            ));
+        }
+        if self.ctx.classes.contains_key(name) {
+            let info = self.ctx.classes[name].clone();
+            let reg = self.alloc_temp()?;
+            self.asm.ref_func(reg, info.new_function);
+            return Ok((
+                reg,
+                Ty::Function {
+                    params: info.new_params.clone(),
+                    ret: Box::new(Ty::Class(name.to_string())),
+                },
+            ));
+        }
+        Err(Error::new(span, format!("unknown variable '{name}'")))
+    }
+
+    fn jsx_tag(&mut self, name: &str, _span: Span) -> Result<(u8, Ty), Error> {
+        if let Some(function) = self.functions.get(name) {
+            let reg = self.alloc_temp()?;
+            self.asm.ref_func(reg, function.index);
+            return Ok((
+                reg,
+                Ty::Function {
+                    params: function.params.clone(),
+                    ret: Box::new(function.ret.clone()),
+                },
+            ));
+        }
+        if let Some(index) = self.ctx.imports.named.get(name).copied() {
+            let reg = self.alloc_temp()?;
+            let thunk = self.ctx.import_thunk(self.types, index);
+            self.asm.ref_func(reg, thunk);
+            let entry = self.ctx.imports.entry(index);
+            return Ok((
+                reg,
+                Ty::Function {
+                    params: entry.params.clone(),
+                    ret: Box::new(entry.ret.clone()),
+                },
+            ));
+        }
+        if let Some(info) = self.ctx.classes.get(name).cloned() {
+            let reg = self.alloc_temp()?;
+            self.asm.ref_func(reg, info.new_function);
+            return Ok((
+                reg,
+                Ty::Function {
+                    params: info.new_params.clone(),
+                    ret: Box::new(Ty::Class(name.to_string())),
+                },
+            ));
+        }
+        let reg = self.string_literal(name)?;
+        Ok((reg, Ty::String))
+    }
+
+    fn template(&mut self, parts: &[TemplatePart]) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let empty = self.string_literal("")?;
+        self.asm.reg(Op::Mov, dest, empty);
+        for part in parts {
+            let (value, _ty) = match part {
+                TemplatePart::Text(text) => {
+                    let reg = self.string_literal(text)?;
+                    (reg, Ty::String)
+                }
+                TemplatePart::Expr(expression) => {
+                    let (reg, ty) = self.expression(expression)?;
+                    if ty != Ty::String {
+                        let string = self.alloc_temp()?;
+                        self.asm.to_string(string, reg);
+                        (string, Ty::String)
+                    } else {
+                        (reg, ty)
+                    }
+                }
+            };
+            let next = self.alloc_temp()?;
+            self.asm.reg3(Op::StringConcat, next, dest, value);
+            self.asm.reg(Op::Mov, dest, next);
+            self.temps = mark + 1;
+        }
+        let _ = self.temps;
+        Ok((dest, Ty::String))
+    }
+
+    fn array_literal(&mut self, entries: &[ArrayEntry]) -> Result<(u8, Ty), Error> {
+        enum Prepared {
+            Value(u8),
+            Spread(u8),
+        }
+
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let mut prepared = Vec::with_capacity(entries.len());
+        let mut element_types = Vec::new();
+        for entry in entries {
+            match entry {
+                ArrayEntry::Value(value) => {
+                    let (reg, ty) = self.expression(value)?;
+                    let ty = self.resolve(&ty)?;
+                    element_types.push(ty);
+                    prepared.push(Prepared::Value(reg));
+                }
+                ArrayEntry::Spread(value, _) => {
+                    let (reg, ty) = self.expression(value)?;
+                    let ty = self.resolve(&ty)?;
+                    let Ty::Array(element) = ty else {
+                        return Err(Error::plain("array spread needs an array value"));
+                    };
+                    element_types.push((*element).clone());
+                    prepared.push(Prepared::Spread(reg));
+                }
+            }
+        }
+        let prepared_end = self.temps;
+        let length = self.alloc_temp()?;
+        let length_mark = self.temps;
+        self.asm.const_i32(length, 0);
+        for item in &prepared {
+            match item {
+                Prepared::Value(..) => {
+                    let one = self.alloc_temp()?;
+                    self.asm.const_i32(one, 1);
+                    self.asm.reg3(Op::I32Add, length, length, one);
+                }
+                Prepared::Spread(reg) => {
+                    let source_len = self.alloc_temp()?;
+                    self.asm.array_len(source_len, *reg);
+                    self.asm.reg3(Op::I32Add, length, length, source_len);
+                }
+            }
+            self.temps = length_mark;
+        }
+        self.asm.array_new(dest, length, 0);
+        self.temps = prepared_end;
+        let write_index = self.alloc_temp()?;
+        let write_mark = self.temps;
+        self.asm.const_i32(write_index, 0);
+        for item in &prepared {
+            match item {
+                Prepared::Value(reg) => {
+                    self.asm.array_set(dest, write_index, *reg);
+                    let one = self.alloc_temp()?;
+                    self.asm.const_i32(one, 1);
+                    self.asm.reg3(Op::I32Add, write_index, write_index, one);
+                }
+                Prepared::Spread(reg) => {
+                    let source_len = self.alloc_temp()?;
+                    self.asm.array_len(source_len, *reg);
+                    let read_index = self.alloc_temp()?;
+                    self.asm.const_i32(read_index, 0);
+                    let loop_start = self.fresh_label("spread_start");
+                    let loop_end = self.fresh_label("spread_end");
+                    self.asm.label(&loop_start);
+                    let condition = self.alloc_temp()?;
+                    self.asm.reg3(Op::I32LtS, condition, read_index, source_len);
+                    self.asm.br_if_not(condition, &loop_end);
+                    let element = self.alloc_temp()?;
+                    self.asm.array_get(element, *reg, read_index);
+                    self.asm.array_set(dest, write_index, element);
+                    let one = self.alloc_temp()?;
+                    self.asm.const_i32(one, 1);
+                    self.asm.reg3(Op::I32Add, read_index, read_index, one);
+                    self.asm.reg3(Op::I32Add, write_index, write_index, one);
+                    self.asm.jump(&loop_start);
+                    self.asm.label(&loop_end);
+                }
+            }
+            self.temps = write_mark;
+        }
+        let element = self.types.common_type(&element_types);
+        self.temps = mark + 1;
+        Ok((dest, Ty::Array(Box::new(element))))
+    }
+
+    fn object_literal(&mut self, entries: &[ObjectEntry], span: Span) -> Result<(u8, Ty), Error> {
+        enum Prepared {
+            Field {
+                name: String,
+                reg: u8,
+                ty: Ty,
+                span: Span,
+            },
+            Spread {
+                reg: u8,
+                fields: Vec<Field>,
+            },
+        }
+
+        let mut parts: Vec<ObjectPart> = Vec::new();
+        flatten_object_parts(entries, &mut parts)?;
+
+        // Compile each value exactly once and keep its register while the shape
+        // is assembled. Object literals are small; the temporary stack bound is
+        // the only practical limit.
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let mut prepared = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                ObjectPart::Field(name, value, field_span) => {
+                    let (reg, ty) = self.expression(&value)?;
+                    let ty = self.resolve(&ty)?;
+                    prepared.push(Prepared::Field {
+                        name,
+                        reg,
+                        ty,
+                        span: field_span,
+                    });
+                }
+                ObjectPart::Spread(expression) => {
+                    let (reg, ty) = self.expression(&expression)?;
+                    let ty = self.resolve(&ty)?;
+                    let Ty::Object(fields) = ty else {
+                        return Err(Error::new(
+                            expression.span(),
+                            "object spread needs an object value",
+                        ));
+                    };
+                    prepared.push(Prepared::Spread { reg, fields });
+                }
+            }
+        }
+
+        let prepared_end = self.temps;
+        let mut names: BTreeMap<String, Field> = BTreeMap::new();
+        for part in &prepared {
+            match part {
+                Prepared::Field { name, ty, span, .. } => {
+                    names.insert(
+                        name.clone(),
+                        Field {
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            optional: false,
+                            span: *span,
+                        },
+                    );
+                }
+                Prepared::Spread { fields, .. } => {
+                    for field in fields {
+                        names.insert(field.name.clone(), field.clone());
+                    }
+                }
+            }
+        }
+        let mut sorted: Vec<String> = names.keys().cloned().collect();
+        sorted.sort();
+        let type_index = self.ctx.struct_type(sorted.len())?;
+        self.asm.struct_new(dest, type_index);
+
+        for part in prepared {
+            match part {
+                Prepared::Field { name, reg, .. } => {
+                    let index = sorted
+                        .binary_search(&name)
+                        .expect("field is in the sorted shape");
+                    self.asm.struct_set(dest, reg, index as u16);
+                }
+                Prepared::Spread { reg, fields } => {
+                    for (source_index, field) in fields.iter().enumerate() {
+                        let target_index = sorted
+                            .binary_search(&field.name)
+                            .expect("spread field is in the shape");
+                        let value = self.alloc_temp()?;
+                        self.asm.struct_get(value, reg, source_index as u16);
+                        self.asm.struct_set(dest, value, target_index as u16);
+                        self.temps = prepared_end;
+                    }
+                }
+            }
+        }
+
+        let ty = self
+            .types
+            .object(names.into_values().collect())
+            .map_err(|error| Error::at(span.line, span.column, error.message))?;
+        self.temps = mark + 1;
+        Ok((dest, ty))
+    }
+
+    fn member(
+        &mut self,
+        object: &Expr,
+        name: &str,
+        span: Span,
+        optional: bool,
+    ) -> Result<(u8, Ty), Error> {
+        // Enum variants: `Color.Red`.
+        if let Expr::Var(enum_name, _) = object
+            && let Some(info) = self.ctx.enums.get(enum_name).cloned()
+            && let Some(variant) = info.variants.get(name)
+        {
+            if !variant.payload.is_empty() {
+                return Err(Error::new(
+                    span,
+                    "payload enum variants must be called, not used as a value",
+                ));
+            }
+            let reg = self.alloc_temp()?;
+            self.asm.const_i32(reg, variant.ordinal);
+            return Ok((reg, Ty::Enum(info.name.clone())));
+        }
+
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (object_reg, object_ty) = self.expression(object)?;
+        let object_ty = self.resolve(&object_ty)?;
+        let access_ty = non_nullish(&object_ty).ok_or_else(|| {
+            Error::new(span, format!("cannot access `{name}` on a nullish value"))
+        })?;
+
+        if optional {
+            let nullish = self.alloc_temp()?;
+            self.asm.is_nullish(nullish, object_reg);
+            let null_label = self.fresh_label("opt_null");
+            let end_label = self.fresh_label("opt_end");
+            self.asm.br_if(nullish, &null_label);
+            let (value, ty) = self.member_from_reg(dest, object_reg, &access_ty, name, span)?;
+            self.asm.reg(Op::Mov, dest, value);
+            self.asm.jump(&end_label);
+            self.asm.label(&null_label);
+            self.asm.const_null(dest);
+            self.asm.label(&end_label);
+            self.temps = mark + 1;
+            return Ok((dest, Ty::Union(vec![ty, Ty::Null])));
+        }
+
+        let (value, ty) = self.member_from_reg(dest, object_reg, &access_ty, name, span)?;
+        self.asm.reg(Op::Mov, dest, value);
+        self.temps = mark + 1;
+        Ok((dest, ty))
+    }
+
+    fn member_from_reg(
+        &mut self,
+        dest: u8,
+        object_reg: u8,
+        object_ty: &Ty,
+        name: &str,
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        if name == "length" {
+            match object_ty {
+                Ty::Array(_) => {
+                    self.asm.array_len(dest, object_reg);
+                    return Ok((dest, Ty::Int));
+                }
+                Ty::String => {
+                    self.asm.string_len(dest, object_reg);
+                    return Ok((dest, Ty::Int));
+                }
+                _ => {}
+            }
+        }
+        if name == "size"
+            && let Ty::Applied { name, .. } = object_ty
+            && name == "Map"
+        {
+            self.asm.map_len(dest, object_reg);
+            return Ok((dest, Ty::Int));
+        }
+        if let Ty::Class(class_name) = object_ty
+            && let Some(class) = self.ctx.classes.get(class_name)
+            && let Some(method) = class.methods.get(name)
+        {
+            // Reading a method as a value is not supported without a bound
+            // method object; report a useful error.
+            let _ = method;
+            return Err(Error::new(
+                span,
+                format!("class method '{name}' must be called, not read as a value"),
+            ));
+        }
+        let (index, field_ty) = self.field(object_ty, name, span)?;
+        self.asm.struct_get(dest, object_reg, index as u16);
+        Ok((dest, field_ty))
+    }
+
+    fn index(
+        &mut self,
+        object: &Expr,
+        index: &Expr,
+        span: Span,
+        optional: bool,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (object_reg, object_ty) = self.expression(object)?;
+        let object_ty = self.resolve(&object_ty)?;
+        let access_ty = non_nullish(&object_ty)
+            .ok_or_else(|| Error::new(span, "cannot index a nullish value"))?;
+        if optional {
+            let nullish = self.alloc_temp()?;
+            self.asm.is_nullish(nullish, object_reg);
+            let null_label = self.fresh_label("opt_null");
+            let end_label = self.fresh_label("opt_end");
+            self.asm.br_if(nullish, &null_label);
+            let (index_reg, index_ty) = self.expression(index)?;
+            let element =
+                self.index_from_reg(dest, object_reg, &access_ty, index_reg, &index_ty, span)?;
+            self.asm.reg(Op::Mov, dest, element.0);
+            self.asm.jump(&end_label);
+            self.asm.label(&null_label);
+            self.asm.const_null(dest);
+            self.asm.label(&end_label);
+            self.temps = mark + 1;
+            return Ok((dest, Ty::Union(vec![element.1, Ty::Null])));
+        }
+        let (index_reg, index_ty) = self.expression(index)?;
+        let element =
+            self.index_from_reg(dest, object_reg, &access_ty, index_reg, &index_ty, span)?;
+        self.asm.reg(Op::Mov, dest, element.0);
+        self.temps = mark + 1;
+        Ok((dest, element.1))
+    }
+
+    fn index_from_reg(
+        &mut self,
+        dest: u8,
+        object_reg: u8,
+        object_ty: &Ty,
+        index_reg: u8,
+        index_ty: &Ty,
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        match object_ty {
+            Ty::Array(element) => {
+                self.expect_type(index_ty, &Ty::Int, span, "array index")?;
+                self.asm.array_get(dest, object_reg, index_reg);
+                Ok((dest, (**element).clone()))
+            }
+            Ty::Applied { name, args } if name == "Map" => {
+                self.asm.map_get(dest, object_reg, index_reg);
+                Ok((
+                    dest,
+                    Ty::Union(vec![args.get(1).cloned().unwrap_or(Ty::Any), Ty::Undefined]),
+                ))
+            }
+            Ty::String => {
+                self.expect_type(index_ty, &Ty::Int, span, "string index")?;
+                self.asm.reg3(Op::StringByteAt, dest, object_reg, index_reg);
+                Ok((dest, Ty::Int))
+            }
+            other => Err(Error::new(span, format!("cannot index {}", other.name()))),
+        }
+    }
+
+    fn call(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        optional: bool,
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let target = self.resolve_target(callee, args)?;
+        match target {
+            CallTarget::MapMethod {
+                object,
+                method,
+                args,
+            } => self.map_method(object, &method, &args, span),
+            CallTarget::EnumConstruct {
+                enum_name,
+                variant,
+                args,
+            } => self.enum_construct(&enum_name, &variant, &args, span),
+            CallTarget::Method { info, object } => {
+                if optional {
+                    self.temps = mark;
+                    let dest = self.alloc_temp()?;
+                    let (object_reg, object_ty) = self.expression(&object)?;
+                    let object_ty = self.resolve(&object_ty)?;
+                    let nullish = self.alloc_temp()?;
+                    self.asm.is_nullish(nullish, object_reg);
+                    let null_label = self.fresh_label("opt_null");
+                    let end_label = self.fresh_label("opt_end");
+                    self.asm.br_if(nullish, &null_label);
+                    let _ =
+                        self.call_method_into(&info, object_reg, &object_ty, args, span, dest)?;
+                    self.asm.jump(&end_label);
+                    self.asm.label(&null_label);
+                    self.asm.const_null(dest);
+                    self.asm.label(&end_label);
+                    self.temps = mark + 1;
+                    return Ok((dest, Ty::Union(vec![info.ret.clone(), Ty::Null])));
+                }
+                let (object_reg, object_ty) = self.expression(&object)?;
+                let object_ty = self.resolve(&object_ty)?;
+                let (dest, ret) =
+                    self.call_method(&info, object_reg, &object_ty, args, span, Some(mark))?;
+                self.temps = mark + 1;
+                Ok((dest, ret))
+            }
+            CallTarget::Local(info) => {
+                if optional {
+                    return self.direct_call(&info, None, args, span, mark);
+                }
+                self.direct_call(&info, None, args, span, mark)
+            }
+            CallTarget::Import(index) => self.import_call(index, args, span, mark),
+            CallTarget::Closure {
+                callee,
+                params,
+                ret,
+                is_async,
+            } => {
+                if optional {
+                    self.temps = mark;
+                    let dest = self.alloc_temp()?;
+                    let (closure_reg, _) = self.expression(&callee)?;
+                    let nullish = self.alloc_temp()?;
+                    self.asm.is_nullish(nullish, closure_reg);
+                    let null_label = self.fresh_label("opt_null");
+                    let end_label = self.fresh_label("opt_end");
+                    self.asm.br_if(nullish, &null_label);
+                    self.call_closure_into(closure_reg, &params, &ret, is_async, args, span, dest)?;
+                    self.asm.jump(&end_label);
+                    self.asm.label(&null_label);
+                    self.asm.const_null(dest);
+                    self.asm.label(&end_label);
+                    self.temps = mark + 1;
+                    return Ok((dest, Ty::Union(vec![ret, Ty::Null])));
+                }
+                let (closure_reg, _) = self.expression(&callee)?;
+                let (dest, ty) = self.call_closure(
+                    closure_reg,
+                    &params,
+                    &ret,
+                    is_async,
+                    args,
+                    span,
+                    Some(mark),
+                )?;
+                self.temps = mark + 1;
+                Ok((dest, ty))
+            }
+        }
+    }
+
+    fn resolve_target(&mut self, callee: &Expr, args: &[CallArg]) -> Result<CallTarget, Error> {
+        if let Expr::Closure {
+            params,
+            ret,
+            is_async,
+            ..
+        } = callee
+        {
+            let params = params
+                .iter()
+                .map(|param| self.resolve(&param.ty))
+                .collect::<Result<Vec<_>, _>>()?;
+            let ret = if *ret == Ty::Any {
+                Ty::Any
+            } else {
+                self.resolve(ret)?
+            };
+            return Ok(CallTarget::Closure {
+                callee: callee.clone(),
+                params,
+                ret,
+                is_async: *is_async,
+            });
+        }
+        if let Expr::Member {
+            object,
+            name,
+            span: _,
+        }
+        | Expr::OptionalMember {
+            object,
+            name,
+            span: _,
+        } = callee
+        {
+            // Enum constructor.
+            if let Expr::Var(enum_name, _) = object.as_ref()
+                && self.ctx.enums.contains_key(enum_name)
+            {
+                return Ok(CallTarget::EnumConstruct {
+                    enum_name: enum_name.clone(),
+                    variant: name.clone(),
+                    args: args.to_vec(),
+                });
+            }
+            // Method on a class instance.
+            if let Some(object_ty) = self.infer_expr_type(object) {
+                let object_ty = non_nullish(&object_ty).unwrap_or(object_ty);
+                if let Ty::Class(class_name) = &object_ty
+                    && let Some(class) = self.ctx.classes.get(class_name.as_str())
+                    && let Some(method) = class.methods.get(name)
+                {
+                    return Ok(CallTarget::Method {
+                        info: method.clone(),
+                        object: (**object).clone(),
+                    });
+                }
+                if let Ty::Applied { name: map_name, .. } = &object_ty
+                    && map_name == "Map"
+                {
+                    return Ok(CallTarget::MapMethod {
+                        object: (**object).clone(),
+                        method: name.clone(),
+                        args: args.to_vec(),
+                    });
+                }
+            }
+        }
+
+        // Function-valued local or field.
+        if let Some(function_ty) = self.infer_expr_type(callee) {
+            let function_ty = non_nullish(&function_ty).unwrap_or(function_ty);
+            if let Ty::Function { params, ret } = function_ty {
+                return Ok(CallTarget::Closure {
+                    callee: callee.clone(),
+                    params,
+                    ret: *ret,
+                    is_async: false,
+                });
+            }
+        }
+
+        if let Some(path) = callee_path(callee) {
+            if path.len() == 1 {
+                let name = &path[0];
+                if self.functions.contains_key(name) {
+                    return Ok(CallTarget::Local(self.functions[name].clone()));
+                }
+                if let Some(index) = self.ctx.imports.named.get(name) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if let Some(index) = self.ctx.imports.linker.get(name) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if abi::resolve_linker(name).is_some() {
+                    let index = self.add_linker(name)?;
+                    return Ok(CallTarget::Import(index));
+                }
+            } else if path.len() == 2 {
+                if let Some(module) = self.ctx.imports.namespaces.get(&path[0]).cloned() {
+                    let index = self.resolve_interface(&module, &path[1], callee.span())?;
+                    return Ok(CallTarget::Import(index));
+                }
+                let full = path.join(".");
+                if let Some(index) = self.ctx.imports.linker.get(&full) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if abi::resolve_linker(&full).is_some() {
+                    let index = self.add_linker(&full)?;
+                    return Ok(CallTarget::Import(index));
+                }
+            } else {
+                let full = path.join(".");
+                if let Some(index) = self.ctx.imports.linker.get(&full) {
+                    return Ok(CallTarget::Import(*index));
+                }
+                if abi::resolve_linker(&full).is_some() {
+                    let index = self.add_linker(&full)?;
+                    return Ok(CallTarget::Import(index));
+                }
+            }
+        }
+
+        Err(Error::new(
+            callee.span(),
+            "cannot resolve call target; import the function or use a function value",
+        ))
+    }
+
+    fn add_linker(&mut self, path: &str) -> Result<usize, Error> {
+        let symbol = abi::resolve_linker(path)
+            .ok_or_else(|| Error::plain(format!("the Aster target does not provide '{path}'")))?;
+        let entry = ResolvedImport {
+            interface: symbol.interface.to_string(),
+            method: symbol.method.to_string(),
+            params: vec![Ty::Any; symbol.params],
+            ret: host_result_ty(symbol.result),
+            permission: symbol.permission,
+        };
+        let index = self.ctx.imports.add(&mut self.ctx.builder, entry)?;
+        self.ctx.imports.linker.insert(path.to_string(), index);
+        Ok(index)
+    }
+
+    fn resolve_interface(
+        &mut self,
+        module: &str,
+        method: &str,
+        span: Span,
+    ) -> Result<usize, Error> {
+        let entry = {
+            let interface = self
+                .sdk
+                .interface(module)
+                .ok_or_else(|| Error::new(span, format!("unknown SDK module '{module}'")))?;
+            let function = interface.functions.get(method).ok_or_else(|| {
+                Error::new(
+                    span,
+                    format!("module '{module}' has no function '{method}'"),
+                )
+            })?;
+            let (params, ret, permission) =
+                resolve_sdk_function(interface, function, self.types, span)?;
+            ResolvedImport {
+                interface: interface.interface.clone(),
+                method: function.name.clone(),
+                params,
+                ret,
+                permission,
+            }
+        };
+        self.ctx.imports.add(&mut self.ctx.builder, entry)
+    }
+
+    fn direct_call(
+        &mut self,
+        info: &FunctionInfo,
+        _object: Option<u8>,
+        args: &[CallArg],
+        span: Span,
+        mark: u8,
+    ) -> Result<(u8, Ty), Error> {
+        let registers = self.prepare_args(args, &info.params, info.required, info.rest, span)?;
+        for (index, reg) in registers.iter().enumerate() {
+            self.asm.reg(Op::Mov, index as u8, *reg);
+        }
+        if info.is_async {
+            let dest = self.alloc_temp()?;
+            self.asm.spawn(dest, info.index, registers.len() as u8);
+            self.temps = mark + 1;
+            return Ok((
+                dest,
+                Ty::Applied {
+                    name: "Task".to_string(),
+                    args: vec![info.ret.clone()],
+                },
+            ));
+        }
+        self.asm.call(info.index, registers.len() as u8);
+        self.temps = mark;
+        let dest = self.alloc_temp()?;
+        if !info.ret.is_unit() {
+            self.asm.reg(Op::Mov, dest, 0);
+        }
+        Ok((dest, info.ret.clone()))
+    }
+
+    fn call_method(
+        &mut self,
+        info: &MethodInfo,
+        object_reg: u8,
+        object_ty: &Ty,
+        args: &[CallArg],
+        span: Span,
+        mark: Option<u8>,
+    ) -> Result<(u8, Ty), Error> {
+        if let Some(mark) = mark {
+            self.temps = mark;
+        }
+        let dest = self.alloc_temp()?;
+        let ret = self.call_method_into(info, object_reg, object_ty, args, span, dest)?;
+        Ok((dest, ret))
+    }
+
+    fn call_method_into(
+        &mut self,
+        info: &MethodInfo,
+        object_reg: u8,
+        _object_ty: &Ty,
+        args: &[CallArg],
+        span: Span,
+        dest: u8,
+    ) -> Result<Ty, Error> {
+        let registers = self.prepare_args(args, &info.params, info.required, info.rest, span)?;
+        self.asm.reg(Op::Mov, 0, object_reg);
+        for (index, reg) in registers.iter().enumerate() {
+            self.asm.reg(Op::Mov, (index + 1) as u8, *reg);
+        }
+        self.asm.call(info.index, (registers.len() + 1) as u8);
+        if !info.ret.is_unit() {
+            self.asm.reg(Op::Mov, dest, 0);
+        }
+        Ok(info.ret.clone())
+    }
+
+    fn import_call(
+        &mut self,
+        index: usize,
+        args: &[CallArg],
+        span: Span,
+        mark: u8,
+    ) -> Result<(u8, Ty), Error> {
+        let entry = self.ctx.imports.entry(index).clone();
+        let registers = self.prepare_args(args, &entry.params, entry.params.len(), false, span)?;
+        for (arg, reg) in registers.iter().enumerate() {
+            self.asm.reg(Op::Mov, arg as u8, *reg);
+        }
+        self.asm.call_import(index as u32, registers.len() as u8);
+        self.temps = mark;
+        let dest = self.alloc_temp()?;
+        if !entry.ret.is_unit() {
+            self.asm.reg(Op::Mov, dest, 0);
+        }
+        Ok((dest, entry.ret))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_closure(
+        &mut self,
+        closure_reg: u8,
+        params: &[Ty],
+        ret: &Ty,
+        is_async: bool,
+        args: &[CallArg],
+        span: Span,
+        mark: Option<u8>,
+    ) -> Result<(u8, Ty), Error> {
+        if let Some(mark) = mark {
+            self.temps = mark;
+        }
+        let dest = self.alloc_temp()?;
+        let ty = self.call_closure_into(closure_reg, params, ret, is_async, args, span, dest)?;
+        Ok((dest, ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_closure_into(
+        &mut self,
+        closure_reg: u8,
+        params: &[Ty],
+        ret: &Ty,
+        is_async: bool,
+        args: &[CallArg],
+        span: Span,
+        dest: u8,
+    ) -> Result<Ty, Error> {
+        let registers = self.prepare_args(args, params, params.len(), false, span)?;
+        for (index, reg) in registers.iter().enumerate() {
+            self.asm.reg(Op::Mov, index as u8, *reg);
+        }
+        if is_async {
+            self.asm
+                .spawn_closure(dest, closure_reg, registers.len() as u8);
+            Ok(Ty::Applied {
+                name: "Task".to_string(),
+                args: vec![ret.clone()],
+            })
+        } else {
+            self.asm
+                .call_closure(dest, closure_reg, registers.len() as u8);
+            Ok(ret.clone())
+        }
+    }
+
+    fn prepare_args(
+        &mut self,
+        args: &[CallArg],
+        params: &[Ty],
+        required: usize,
+        has_rest: bool,
+        span: Span,
+    ) -> Result<Vec<u8>, Error> {
+        if args.len() < required {
+            return Err(Error::new(
+                span,
+                format!(
+                    "function takes at least {required} arguments but {} were supplied",
+                    args.len()
+                ),
+            ));
+        }
+        if !has_rest && args.len() > params.len() {
+            return Err(Error::new(
+                span,
+                format!(
+                    "function takes {} arguments but {} were supplied",
+                    params.len(),
+                    args.len()
+                ),
+            ));
+        }
+        let fixed = if has_rest {
+            params.len().saturating_sub(1)
+        } else {
+            params.len()
+        };
+        let mut registers = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let CallArg::Value(value) = arg else {
+                return Err(Error::new(
+                    value_span(arg),
+                    "call spread needs an explicit array; expand it with rest parameters",
+                ));
+            };
+            let (reg, ty) = self.expression(value)?;
+            let expected = if index < fixed {
+                params[index].clone()
+            } else if has_rest {
+                match params.last() {
+                    Some(Ty::Array(element)) => (**element).clone(),
+                    _ => Ty::Any,
+                }
+            } else {
+                return Err(Error::new(
+                    value.span(),
+                    "too many arguments for this function",
+                ));
+            };
+            self.check_assign(
+                &ty,
+                &expected,
+                value.span(),
+                &format!("argument {}", index + 1),
+            )?;
+            let coerced = self.coerce(reg, &ty, &expected)?;
+            registers.push(coerced);
+        }
+        Ok(registers)
+    }
+
+    fn map_method(
+        &mut self,
+        object: Expr,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (object_reg, object_ty) = self.expression(&object)?;
+        let object_ty = self.resolve(&object_ty)?;
+        let (key_ty, value_ty) = match &object_ty {
+            Ty::Applied { name, args } if name == "Map" => (
+                args.first().cloned().unwrap_or(Ty::Any),
+                args.get(1).cloned().unwrap_or(Ty::Any),
+            ),
+            _ => (Ty::Any, Ty::Any),
+        };
+        let mut values = Vec::new();
+        for arg in args {
+            match arg {
+                CallArg::Value(value) => values.push(self.expression(value)?),
+                CallArg::Spread(value, _) => {
+                    let _ = value;
+                    return Err(Error::new(span, "map methods do not take spread arguments"));
+                }
+            }
+        }
+        match method {
+            "get" => {
+                if values.len() != 1 {
+                    return Err(Error::new(span, "Map.get takes one argument"));
+                }
+                if let Some((_, ty)) = values.first() {
+                    self.check_assign(ty, &key_ty, span, "Map key")?;
+                }
+                self.asm.map_get(dest, object_reg, values[0].0);
+                self.temps = mark + 1;
+                Ok((dest, Ty::Union(vec![value_ty, Ty::Undefined])))
+            }
+            "set" => {
+                if values.len() != 2 {
+                    return Err(Error::new(span, "Map.set takes two arguments"));
+                }
+                self.asm.map_set(object_reg, values[0].0, values[1].0);
+                let unit = self.alloc_temp()?;
+                self.asm.const_unit(unit);
+                self.temps = mark + 1;
+                Ok((unit, Ty::Unit))
+            }
+            "has" => {
+                if values.len() != 1 {
+                    return Err(Error::new(span, "Map.has takes one argument"));
+                }
+                self.asm.map_has(dest, object_reg, values[0].0);
+                self.temps = mark + 1;
+                Ok((dest, Ty::Bool))
+            }
+            "delete" => {
+                if values.len() != 1 {
+                    return Err(Error::new(span, "Map.delete takes one argument"));
+                }
+                self.asm.map_delete(dest, object_reg, values[0].0);
+                self.temps = mark + 1;
+                Ok((dest, Ty::Bool))
+            }
+            other => Err(Error::new(span, format!("Map has no method '{other}'"))),
+        }
+    }
+
+    fn enum_construct(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let info = self
+            .ctx
+            .enums
+            .get(enum_name)
+            .cloned()
+            .ok_or_else(|| Error::new(span, format!("unknown enum '{enum_name}'")))?;
+        let variant = info.variants.get(variant_name).cloned().ok_or_else(|| {
+            Error::new(
+                span,
+                format!("enum '{enum_name}' has no variant '{variant_name}'"),
+            )
+        })?;
+        if variant.payload.is_empty() {
+            if !args.is_empty() {
+                return Err(Error::new(span, "this enum variant has no payload"));
+            }
+            let dest = self.alloc_temp()?;
+            self.asm.const_i32(dest, variant.ordinal);
+            return Ok((dest, Ty::Enum(enum_name.to_string())));
+        }
+        if args.len() != variant.payload.len() {
+            return Err(Error::new(
+                span,
+                format!(
+                    "variant '{variant_name}' takes {} values but {} were supplied",
+                    variant.payload.len(),
+                    args.len()
+                ),
+            ));
+        }
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let type_index = self.ctx.struct_type(1 + variant.payload.len())?;
+        self.asm.struct_new(dest, type_index);
+        let tag = self.alloc_temp()?;
+        self.asm.const_i32(tag, variant.ordinal);
+        self.asm.struct_set(dest, tag, 0);
+        for (index, (arg, expected)) in args.iter().zip(&variant.payload).enumerate() {
+            let CallArg::Value(value) = arg else {
+                return Err(Error::new(
+                    span,
+                    "enum payloads do not take spread arguments",
+                ));
+            };
+            let (reg, ty) = self.expression(value)?;
+            self.check_assign(&ty, expected, value.span(), "enum payload")?;
+            let reg = self.coerce(reg, &ty, expected)?;
+            self.asm.struct_set(dest, reg, (index + 1) as u16);
+        }
+        self.temps = mark + 1;
+        Ok((dest, Ty::Enum(enum_name.to_string())))
+    }
+
+    fn new_expression(
+        &mut self,
+        callee: &Expr,
+        args: &[CallArg],
+        type_args: &[Ty],
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        if let Expr::Var(name, _) = callee {
+            if name == "Map" {
+                let dest = self.alloc_temp()?;
+                self.asm.map_new(dest);
+                let args = if type_args.len() == 2 {
+                    vec![self.resolve(&type_args[0])?, self.resolve(&type_args[1])?]
+                } else {
+                    vec![Ty::Any, Ty::Any]
+                };
+                return Ok((
+                    dest,
+                    Ty::Applied {
+                        name: "Map".to_string(),
+                        args,
+                    },
+                ));
+            }
+            if let Some(info) = self.ctx.classes.get(name).cloned() {
+                let local_mark = self.temps;
+                let registers = self.prepare_args(
+                    args,
+                    &info.new_params,
+                    info.new_required,
+                    info.new_rest,
+                    span,
+                )?;
+                for (index, reg) in registers.iter().enumerate() {
+                    self.asm.reg(Op::Mov, index as u8, *reg);
+                }
+                self.asm.call(info.new_function, registers.len() as u8);
+                self.temps = local_mark;
+                let dest = self.alloc_temp()?;
+                self.asm.reg(Op::Mov, dest, 0);
+                return Ok((dest, Ty::Class(name.clone())));
+            }
+        }
+        Err(Error::new(span, "`new` needs a class name or `Map`"))
+    }
+
+    fn ternary(
+        &mut self,
+        condition: &Expr,
+        then_value: &Expr,
+        else_value: &Expr,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (condition_reg, condition_ty) = self.expression(condition)?;
+        self.expect_type(
+            &condition_ty,
+            &Ty::Bool,
+            condition.span(),
+            "ternary condition",
+        )?;
+        let else_label = self.fresh_label("ternary_else");
+        let end_label = self.fresh_label("ternary_end");
+        self.asm.br_if_not(condition_reg, &else_label);
+        let (then_reg, then_ty) = self.expression(then_value)?;
+        self.asm.reg(Op::Mov, dest, then_reg);
+        self.asm.jump(&end_label);
+        self.asm.label(&else_label);
+        let (else_reg, else_ty) = self.expression(else_value)?;
+        self.asm.reg(Op::Mov, dest, else_reg);
+        self.asm.label(&end_label);
+        let ty = if then_ty == else_ty {
+            then_ty
+        } else {
+            Ty::Union(vec![then_ty, else_ty])
+        };
+        self.temps = mark + 1;
+        Ok((dest, ty))
+    }
+
+    fn closure(&mut self, id: usize) -> Result<(u8, Ty), Error> {
+        let info = self
+            .ctx
+            .closures
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Error::plain(format!("unknown closure {id}")))?;
+        let mut capture_types = BTreeMap::new();
+        for name in &info.captures {
+            let var = self.lookup_optional(name).ok_or_else(|| {
+                Error::plain(format!(
+                    "closure capture '{name}' is not in scope at its creation site"
+                ))
+            })?;
+            if !var.boxed {
+                return Err(Error::plain(format!(
+                    "closure capture '{name}' is not boxed; this is a compiler bug"
+                )));
+            }
+            capture_types.insert(name.clone(), var.ty.clone());
+        }
+        if let Some(entry) = self.ctx.closures.get_mut(&id) {
+            entry.capture_types = capture_types;
+        }
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let length = self.alloc_temp()?;
+        self.asm.const_i32(length, info.captures.len() as i32);
+        let env = self.alloc_temp()?;
+        self.asm.array_new(env, length, 0);
+        let prepared_end = self.temps;
+        for (index, name) in info.captures.iter().enumerate() {
+            let var = self.lookup_optional(name).expect("capture exists");
+            let index_reg = self.alloc_temp()?;
+            self.asm.const_i32(index_reg, index as i32);
+            self.asm.array_set(env, index_reg, var.reg);
+            self.temps = prepared_end;
+        }
+        self.asm.closure_new(dest, env, info.function_index);
+        let params = info
+            .params
+            .iter()
+            .map(|param| self.resolve(&param.ty))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ret = if info.ret == Ty::Any {
+            Ty::Any
+        } else {
+            self.resolve(&info.ret)?
+        };
+        self.temps = mark + 1;
+        Ok((
+            dest,
+            Ty::Function {
+                params,
+                ret: Box::new(ret),
+            },
+        ))
+    }
+
+    fn nullish(&mut self, left: &Expr, right: &Expr) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (left_reg, left_ty) = self.expression(left)?;
+        let nullish = self.alloc_temp()?;
+        self.asm.is_nullish(nullish, left_reg);
+        let else_label = self.fresh_label("nullish_right");
+        let end_label = self.fresh_label("nullish_end");
+        self.asm.br_if(nullish, &else_label);
+        self.asm.reg(Op::Mov, dest, left_reg);
+        self.asm.jump(&end_label);
+        self.asm.label(&else_label);
+        let (right_reg, right_ty) = self.expression(right)?;
+        self.asm.reg(Op::Mov, dest, right_reg);
+        self.asm.label(&end_label);
+        let ty = nullish_result(&left_ty, &right_ty);
+        self.temps = mark + 1;
+        Ok((dest, ty))
+    }
+
+    fn unary(&mut self, op: UnaryOp, value: &Expr, span: Span) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (reg, ty) = self.expression(value)?;
+        match op {
+            UnaryOp::Neg => match ty {
+                Ty::Int => {
+                    let zero = self.alloc_temp()?;
+                    self.asm.const_i32(zero, 0);
+                    self.asm.reg3(Op::I32Sub, dest, zero, reg);
+                }
+                Ty::Long => {
+                    let zero = self.alloc_temp()?;
+                    self.asm.const_i64(zero, 0);
+                    self.asm.reg3(Op::I64Sub, dest, zero, reg);
+                }
+                Ty::Float => {
+                    self.asm.reg(Op::F64Neg, dest, reg);
+                }
+                other => {
+                    return Err(Error::new(span, format!("cannot negate {}", other.name())));
+                }
+            },
+            UnaryOp::Not => {
+                self.expect_type(&ty, &Ty::Bool, span, "`!` operand")?;
+                self.bool_not(dest, reg)?;
+            }
+            UnaryOp::BitNot => match ty {
+                Ty::Int => {
+                    let all = self.alloc_temp()?;
+                    self.asm.const_i32(all, -1);
+                    self.asm.reg3(Op::I32Xor, dest, reg, all);
+                }
+                Ty::Long => {
+                    let all = self.alloc_temp()?;
+                    self.asm.const_i64(all, -1);
+                    self.asm.reg3(Op::I64Xor, dest, reg, all);
+                }
+                other => {
+                    return Err(Error::new(
+                        span,
+                        format!("cannot bitwise-negate {}", other.name()),
+                    ));
+                }
+            },
+        }
+        let _ = span;
+        self.temps = mark + 1;
+        Ok((dest, ty))
+    }
+
+    fn update(
+        &mut self,
+        target: &Expr,
+        op: UpdateOp,
+        prefix: bool,
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let mut prepared = self.prepare_target(target)?;
+        let (old, old_ty) = self.read_prepared(&prepared)?;
+        let old_saved = self.alloc_temp()?;
+        self.asm.reg(Op::Mov, old_saved, old);
+        let one = self.alloc_temp()?;
+        match old_ty {
+            Ty::Int => self.asm.const_i32(one, 1),
+            Ty::Long => self.asm.const_i64(one, 1),
+            Ty::Float => self.asm.const_f64(one, 1.0),
+            other => {
+                return Err(Error::new(span, format!("cannot update {}", other.name())));
+            }
+        }
+        let dest = self.alloc_temp()?;
+        let op = match op {
+            UpdateOp::Increment => BinaryOp::Add,
+            UpdateOp::Decrement => BinaryOp::Sub,
+        };
+        let result_ty = self.binary(op, &old_ty, &old_ty, dest, old_saved, one, span)?;
+        self.write_prepared(&mut prepared, dest)?;
+        let result = if prefix { dest } else { old_saved };
+        self.temps = mark + 1;
+        Ok((result, result_ty))
+    }
+
+    // ---- assignment targets ---------------------------------------------
+
+    fn prepare_target(&mut self, target: &Expr) -> Result<PreparedTarget, Error> {
+        match target {
+            Expr::Var(name, span) => {
+                let var = self.lookup(name, *span)?;
+                if !var.mutable {
+                    return Err(Error::new(
+                        *span,
+                        format!("cannot assign to immutable binding `{name}`"),
+                    ));
+                }
+                Ok(PreparedTarget::Var(var))
+            }
+            Expr::Member { object, name, span } => {
+                let (object_reg, object_ty) = self.expression(object)?;
+                let object_ty = self.resolve(&object_ty)?;
+                let (index, field_ty) = self.field(&object_ty, name, *span)?;
+                Ok(PreparedTarget::Member {
+                    object: object_reg,
+                    index: index as u16,
+                    ty: field_ty,
+                })
+            }
+            Expr::Index {
+                object,
+                index,
+                span,
+            } => {
+                let (object_reg, object_ty) = self.expression(object)?;
+                let object_ty = self.resolve(&object_ty)?;
+                let (index_reg, index_ty) = self.expression(index)?;
+                match &object_ty {
+                    Ty::Array(element) => {
+                        self.expect_type(&index_ty, &Ty::Int, *span, "array index")?;
+                        Ok(PreparedTarget::Array {
+                            object: object_reg,
+                            index: index_reg,
+                            ty: (**element).clone(),
+                        })
+                    }
+                    Ty::Applied { name, args } if name == "Map" => Ok(PreparedTarget::Map {
+                        object: object_reg,
+                        key: index_reg,
+                        ty: args.get(1).cloned().unwrap_or(Ty::Any),
+                    }),
+                    other => Err(Error::new(*span, format!("cannot index {}", other.name()))),
+                }
+            }
+            other => Err(Error::new(other.span(), "invalid assignment target")),
+        }
+    }
+
+    fn read_prepared(&mut self, target: &PreparedTarget) -> Result<(u8, Ty), Error> {
+        match target {
+            PreparedTarget::Var(var) => self.read_var(var),
+            PreparedTarget::Member { object, index, ty } => {
+                let dest = self.alloc_temp()?;
+                self.asm.struct_get(dest, *object, *index);
+                Ok((dest, ty.clone()))
+            }
+            PreparedTarget::Array { object, index, ty } => {
+                let dest = self.alloc_temp()?;
+                self.asm.array_get(dest, *object, *index);
+                Ok((dest, ty.clone()))
+            }
+            PreparedTarget::Map { object, key, ty } => {
+                let dest = self.alloc_temp()?;
+                self.asm.map_get(dest, *object, *key);
+                Ok((dest, ty.clone()))
+            }
+        }
+    }
+
+    fn write_prepared(&mut self, target: &mut PreparedTarget, value: u8) -> Result<(), Error> {
+        match target {
+            PreparedTarget::Var(var) => self.write_var(var, value),
+            PreparedTarget::Member { object, index, .. } => {
+                self.asm.struct_set(*object, value, *index);
+                Ok(())
+            }
+            PreparedTarget::Array { object, index, .. } => {
+                self.asm.array_set(*object, *index, value);
+                Ok(())
+            }
+            PreparedTarget::Map { object, key, .. } => {
+                self.asm.map_set(*object, *key, value);
+                Ok(())
+            }
+        }
+    }
+
+    // ---- operators -------------------------------------------------------
+
+    fn logical(
+        &mut self,
+        op: BinaryOp,
+        left: &Expr,
+        right: &Expr,
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let shortcut = self.fresh_label("logic_short");
+        let end = self.fresh_label("logic_end");
+        let (left_reg, left_ty) = self.expression(left)?;
+        self.expect_type(&left_ty, &Ty::Bool, span, "logical operand")?;
+        match op {
+            BinaryOp::And => {
+                self.asm.br_if_not(left_reg, &shortcut);
+                let (right_reg, right_ty) = self.expression(right)?;
+                self.expect_type(&right_ty, &Ty::Bool, right.span(), "logical operand")?;
+                self.asm.reg(Op::Mov, dest, right_reg);
+                self.asm.jump(&end);
+                self.asm.label(&shortcut);
+                self.const_bool(dest, false)?;
+                self.asm.label(&end);
+            }
+            BinaryOp::Or => {
+                self.asm.br_if(left_reg, &shortcut);
+                let (right_reg, right_ty) = self.expression(right)?;
+                self.expect_type(&right_ty, &Ty::Bool, right.span(), "logical operand")?;
+                self.asm.reg(Op::Mov, dest, right_reg);
+                self.asm.jump(&end);
+                self.asm.label(&shortcut);
+                self.const_bool(dest, true)?;
+                self.asm.label(&end);
+            }
+            _ => unreachable!(),
+        }
+        self.temps = mark + 1;
+        Ok((dest, Ty::Bool))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Ty,
+        right: &Ty,
+        dest: u8,
+        a: u8,
+        b: u8,
+        span: Span,
+    ) -> Result<Ty, Error> {
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && (left.is_nullish() || right.is_nullish()) {
+            return self.nullish_equality(op == BinaryOp::Eq, left, right, dest, a, b);
+        }
+        if left != right && !(matches!(op, BinaryOp::Eq | BinaryOp::Ne)) {
+            return Err(Error::new(
+                span,
+                format!(
+                    "no implicit coercion: {} and {} are different types",
+                    left.name(),
+                    right.name()
+                ),
+            ));
+        }
+        let numeric = matches!(left, Ty::Int | Ty::Long | Ty::Float);
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                if left == &Ty::String && op == BinaryOp::Add {
+                    self.asm.reg3(Op::StringConcat, dest, a, b);
+                    return Ok(Ty::String);
+                }
+                if !numeric {
+                    return Err(Error::new(
+                        span,
+                        format!("operator is not defined for {}", left.name()),
+                    ));
+                }
+                if op == BinaryOp::Rem && left == &Ty::Float {
+                    return Err(Error::new(span, "float does not support `%`"));
+                }
+                let instruction = match (left, op) {
+                    (Ty::Int, BinaryOp::Add) => Op::I32Add,
+                    (Ty::Int, BinaryOp::Sub) => Op::I32Sub,
+                    (Ty::Int, BinaryOp::Mul) => Op::I32Mul,
+                    (Ty::Int, BinaryOp::Div) => Op::I32DivS,
+                    (Ty::Int, BinaryOp::Rem) => Op::I32RemS,
+                    (Ty::Long, BinaryOp::Add) => Op::I64Add,
+                    (Ty::Long, BinaryOp::Sub) => Op::I64Sub,
+                    (Ty::Long, BinaryOp::Mul) => Op::I64Mul,
+                    (Ty::Long, BinaryOp::Div) => Op::I64DivS,
+                    (Ty::Long, BinaryOp::Rem) => Op::I64RemS,
+                    (Ty::Float, BinaryOp::Add) => Op::F64Add,
+                    (Ty::Float, BinaryOp::Sub) => Op::F64Sub,
+                    (Ty::Float, BinaryOp::Mul) => Op::F64Mul,
+                    (Ty::Float, BinaryOp::Div) => Op::F64Div,
+                    _ => unreachable!(),
+                };
+                self.asm.reg3(instruction, dest, a, b);
+                Ok(left.clone())
+            }
+            BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::ShrU => {
+                let instruction = match (left, op) {
+                    (Ty::Int, BinaryOp::BitAnd) => Op::I32And,
+                    (Ty::Int, BinaryOp::BitOr) => Op::I32Or,
+                    (Ty::Int, BinaryOp::BitXor) => Op::I32Xor,
+                    (Ty::Int, BinaryOp::Shl) => Op::I32Shl,
+                    (Ty::Int, BinaryOp::Shr) => Op::I32ShrS,
+                    (Ty::Int, BinaryOp::ShrU) => Op::I32ShrU,
+                    (Ty::Long, BinaryOp::BitAnd) => Op::I64And,
+                    (Ty::Long, BinaryOp::BitOr) => Op::I64Or,
+                    (Ty::Long, BinaryOp::BitXor) => Op::I64Xor,
+                    (Ty::Long, BinaryOp::Shl) => Op::I64Shl,
+                    (Ty::Long, BinaryOp::Shr) => Op::I64ShrS,
+                    (Ty::Long, BinaryOp::ShrU) => Op::I64ShrU,
+                    _ => {
+                        return Err(Error::new(
+                            span,
+                            format!("bitwise operators need integers, not {}", left.name()),
+                        ));
+                    }
+                };
+                self.asm.reg3(instruction, dest, a, b);
+                Ok(left.clone())
+            }
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let equal = op == BinaryOp::Eq;
+                match left {
+                    Ty::Int => {
+                        self.asm
+                            .reg3(if equal { Op::I32Eq } else { Op::I32Ne }, dest, a, b);
+                    }
+                    Ty::Long => {
+                        self.asm
+                            .reg3(if equal { Op::I64Eq } else { Op::I64Ne }, dest, a, b);
+                    }
+                    Ty::Float => {
+                        self.asm
+                            .reg3(if equal { Op::F64Eq } else { Op::F64Ne }, dest, a, b);
+                    }
+                    Ty::String => {
+                        self.asm.reg3(Op::StringEq, dest, a, b);
+                        if !equal {
+                            let inverted = self.alloc_temp()?;
+                            self.bool_not(inverted, dest)?;
+                            self.asm.reg(Op::Mov, dest, inverted);
+                        }
+                    }
+                    Ty::Bool => self.bool_equality(dest, a, b, equal)?,
+                    Ty::Enum(name)
+                        if self
+                            .ctx
+                            .enums
+                            .get(name)
+                            .map(|e| e.all_simple)
+                            .unwrap_or(false) =>
+                    {
+                        self.asm
+                            .reg3(if equal { Op::I32Eq } else { Op::I32Ne }, dest, a, b);
+                    }
+                    Ty::Any
+                    | Ty::Object(_)
+                    | Ty::Array(_)
+                    | Ty::Function { .. }
+                    | Ty::Class(_)
+                    | Ty::Enum(_)
+                    | Ty::Applied { .. } => {
+                        self.asm.reg3(Op::RefEq, dest, a, b);
+                        if !equal {
+                            let inverted = self.alloc_temp()?;
+                            self.bool_not(inverted, dest)?;
+                            self.asm.reg(Op::Mov, dest, inverted);
+                        }
+                    }
+                    Ty::Unit | Ty::Undefined | Ty::Null => {
+                        let literal = equal;
+                        self.const_bool(dest, literal)?;
+                    }
+                    Ty::Named(_) | Ty::Generic(_) | Ty::Intersection(_) | Ty::Union(_) => {
+                        self.asm.reg3(Op::RefEq, dest, a, b);
+                        if !equal {
+                            let inverted = self.alloc_temp()?;
+                            self.bool_not(inverted, dest)?;
+                            self.asm.reg(Op::Mov, dest, inverted);
+                        }
+                    }
+                }
+                Ok(Ty::Bool)
+            }
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                if !numeric {
+                    return Err(Error::new(
+                        span,
+                        format!("ordering comparison is not defined for {}", left.name()),
+                    ));
+                }
+                let instruction = match (left, op) {
+                    (Ty::Int, BinaryOp::Lt) => Op::I32LtS,
+                    (Ty::Int, BinaryOp::Le) => Op::I32LeS,
+                    (Ty::Int, BinaryOp::Gt) => Op::I32GtS,
+                    (Ty::Int, BinaryOp::Ge) => Op::I32GeS,
+                    (Ty::Long, BinaryOp::Lt) => Op::I64LtS,
+                    (Ty::Long, BinaryOp::Le) => Op::I64LeS,
+                    (Ty::Long, BinaryOp::Gt) => Op::I64GtS,
+                    (Ty::Long, BinaryOp::Ge) => Op::I64GeS,
+                    (Ty::Float, BinaryOp::Lt) => Op::F64Lt,
+                    (Ty::Float, BinaryOp::Le) => Op::F64Le,
+                    (Ty::Float, BinaryOp::Gt) => Op::F64Gt,
+                    (Ty::Float, BinaryOp::Ge) => Op::F64Ge,
+                    _ => unreachable!(),
+                };
+                self.asm.reg3(instruction, dest, a, b);
+                Ok(Ty::Bool)
+            }
+            BinaryOp::And | BinaryOp::Or | BinaryOp::Nullish => {
+                unreachable!("logical operators use control flow")
+            }
+        }
+    }
+
+    fn nullish_equality(
+        &mut self,
+        equal: bool,
+        left: &Ty,
+        right: &Ty,
+        dest: u8,
+        a: u8,
+        b: u8,
+    ) -> Result<Ty, Error> {
+        if left.is_nullish() && right.is_nullish() {
+            self.const_bool(dest, equal)?;
+            return Ok(Ty::Bool);
+        }
+        let value = if left.is_nullish() { b } else { a };
+        let check = self.alloc_temp()?;
+        self.asm.is_nullish(check, value);
+        if !equal {
+            let inverted = self.alloc_temp()?;
+            self.bool_not(inverted, check)?;
+            self.asm.reg(Op::Mov, dest, inverted);
+        } else {
+            self.asm.reg(Op::Mov, dest, check);
+        }
+        Ok(Ty::Bool)
+    }
+
+    // ---- helpers ---------------------------------------------------------
+
+    fn compile_parameters(&mut self, params: &[Param]) -> Result<(), Error> {
+        self.scopes.push(BTreeMap::new());
+        let needs_arg_ops = params
+            .iter()
+            .any(|param| param.rest || param.default.is_some());
+        if !needs_arg_ops {
+            // Fast path: keep packages that do not use defaults/rest loadable on
+            // the original VM (no ArgCount/ArgAt opcodes).
+            for (index, param) in params.iter().enumerate() {
+                let ty = self.resolve(&param.ty)?;
+                let value = self.alloc_temp()?;
+                self.asm
+                    .reg(Op::Mov, value, (index + self.arg_offset as usize) as u8);
+                self.bind_pattern(&param.pattern, &ty, value, false)?;
+            }
+            self.temps = 0;
+            return Ok(());
+        }
+
+        let argc = self.alloc_temp()?;
+        self.asm.arg_count(argc);
+        for (user_index, param) in params.iter().enumerate() {
+            if param.rest {
+                let declared = self.resolve(&param.ty)?;
+                let ty = match declared {
+                    Ty::Array(_) => declared,
+                    other => Ty::Array(Box::new(other)),
+                };
+                let array = self.build_rest(argc, user_index)?;
+                self.bind_pattern(&param.pattern, &ty, array, false)?;
+                break;
+            }
+            let ty = self.resolve(&param.ty)?;
+            let value = self.param_value(argc, user_index, param, &ty)?;
+            self.bind_pattern(&param.pattern, &ty, value, false)?;
+        }
+        self.temps = 0;
+        Ok(())
+    }
+
+    fn param_value(&mut self, argc: u8, index: usize, param: &Param, ty: &Ty) -> Result<u8, Error> {
+        let dest = self.alloc_temp()?;
+        let has_value = self.alloc_temp()?;
+        let index_reg = self.alloc_temp()?;
+        self.asm
+            .const_i32(index_reg, (index + self.arg_offset as usize) as i32);
+        self.asm.reg3(Op::I32LtS, has_value, index_reg, argc);
+        let default_label = self.fresh_label("param_default");
+        let end_label = self.fresh_label("param_end");
+        self.asm.br_if_not(has_value, &default_label);
+        self.asm
+            .reg(Op::Mov, dest, (index + self.arg_offset as usize) as u8);
+        self.asm.jump(&end_label);
+        self.asm.label(&default_label);
+        if let Some(default) = &param.default {
+            let (reg, actual) = self.expression(default)?;
+            self.check_assign(&actual, ty, default.span(), "default value")?;
+            let reg = self.coerce(reg, &actual, ty)?;
+            self.asm.reg(Op::Mov, dest, reg);
+        } else {
+            self.asm.const_unit(dest);
+        }
+        self.asm.label(&end_label);
+        Ok(dest)
+    }
+
+    fn build_rest(&mut self, argc: u8, fixed: usize) -> Result<u8, Error> {
+        let mark = self.temps;
+        let array = self.alloc_temp()?;
+        let length = self.alloc_temp()?;
+        let fixed_reg = self.alloc_temp()?;
+        self.asm
+            .const_i32(fixed_reg, (fixed + self.arg_offset as usize) as i32);
+        self.asm.reg3(Op::I32Sub, length, argc, fixed_reg);
+        let zero = self.alloc_temp()?;
+        self.asm.const_i32(zero, 0);
+        let negative = self.alloc_temp()?;
+        self.asm.reg3(Op::I32LtS, negative, length, zero);
+        self.asm.select(length, negative, zero, length);
+        self.asm.array_new(array, length, 0);
+        let index = self.alloc_temp()?;
+        self.asm.const_i32(index, 0);
+        let arg_index = self.alloc_temp()?;
+        let item = self.alloc_temp()?;
+        let start = self.fresh_label("rest_start");
+        let end = self.fresh_label("rest_end");
+        self.asm.label(&start);
+        let condition = self.alloc_temp()?;
+        self.asm.reg3(Op::I32LtS, condition, index, length);
+        self.asm.br_if_not(condition, &end);
+        self.asm.reg3(Op::I32Add, arg_index, index, fixed_reg);
+        self.asm.arg_at(item, arg_index);
+        self.asm.array_set(array, index, item);
+        let one = self.alloc_temp()?;
+        self.asm.const_i32(one, 1);
+        self.asm.reg3(Op::I32Add, index, index, one);
+        self.asm.jump(&start);
+        self.asm.label(&end);
+        self.temps = mark + 1;
+        Ok(array)
+    }
+
+    fn compile_class_new(&mut self, info: &ClassInfo, class: &ClassDecl) -> Result<(), Error> {
+        self.scopes.push(BTreeMap::new());
+        let this_reg = self.alloc_temp()?;
+        let type_index = self.ctx.struct_type(info.fields.len())?;
+        self.asm.struct_new(this_reg, type_index);
+        let this_local = self.alloc_local()?;
+        self.asm.reg(Op::Mov, this_local, this_reg);
+        self.define(
+            "this",
+            Var {
+                reg: this_local,
+                ty: Ty::Class(class.name.clone()),
+                mutable: false,
+                boxed: self.boxed.contains("this"),
+            },
+        )?;
+        // Field defaults.
+        for field in &info.fields {
+            if let Some(class_field) = class.fields.iter().find(|f| f.name == field.name)
+                && let Some(default) = &class_field.default
+            {
+                let (reg, actual) = self.expression(default)?;
+                self.check_assign(&actual, &field.ty, default.span(), "field default")?;
+                let reg = self.coerce(reg, &actual, &field.ty)?;
+                let index = info
+                    .fields
+                    .iter()
+                    .position(|candidate| candidate.name == field.name)
+                    .expect("field");
+                self.asm.struct_set(this_local, reg, index as u16);
+            }
+        }
+        if let Some(constructor) = &info.constructor
+            && let Some(body) = &constructor.body
+        {
+            self.compile_parameters(&constructor.params)?;
+            self.compile_block(body)?;
+        }
+        self.asm.reg(Op::Mov, 0, this_local);
+        self.asm.ret();
+        Ok(())
+    }
+
+    fn compile_method(
+        &mut self,
+        _info: &MethodInfo,
+        method: &Function,
+        class_name: &str,
+    ) -> Result<(), Error> {
+        self.scopes.push(BTreeMap::new());
+        let this_reg = self.alloc_local()?;
+        self.asm.reg(Op::Mov, this_reg, 0);
+        self.define(
+            "this",
+            Var {
+                reg: this_reg,
+                ty: Ty::Class(class_name.to_string()),
+                mutable: false,
+                boxed: self.boxed.contains("this"),
+            },
+        )?;
+        self.compile_parameters(&method.params)?;
+        if let Some(body) = &method.body {
+            self.compile_block(body)?;
+        }
+        self.emit_default_return(method.span)
+    }
+
+    fn compile_closure(&mut self, info: &ClosureInfo) -> Result<(), Error> {
+        self.scopes.push(BTreeMap::new());
+        let env_reg = self.alloc_local()?;
+        self.asm.reg(Op::Mov, env_reg, 0);
+        for (index, name) in info.captures.iter().enumerate() {
+            let ty = info.capture_types.get(name).cloned().unwrap_or(Ty::Any);
+            let value = self.alloc_temp()?;
+            let index_reg = self.alloc_temp()?;
+            self.asm.const_i32(index_reg, index as i32);
+            self.asm.array_get(value, env_reg, index_reg);
+            let local = self.alloc_local()?;
+            self.asm.reg(Op::Mov, local, value);
+            self.define(
+                name,
+                Var {
+                    reg: local,
+                    ty,
+                    mutable: true,
+                    boxed: true,
+                },
+            )?;
+            self.temps = 0;
+        }
+        self.compile_parameters(&info.params)?;
+        self.compile_block(&info.body)?;
+        self.emit_default_return(Span::new(0, 0))
+    }
+
+    fn emit_default_return(&mut self, span: Span) -> Result<(), Error> {
+        match &self.ret {
+            Ty::Unit => self.asm.ret(),
+            Ty::Int => {
+                self.asm.const_i32(0, 0);
+                self.asm.ret();
+            }
+            Ty::Long => {
+                self.asm.const_i64(0, 0);
+                self.asm.ret();
+            }
+            Ty::Float => {
+                self.asm.const_f64(0, 0.0);
+                self.asm.ret();
+            }
+            Ty::Bool => {
+                self.const_bool(0, false)?;
+                self.asm.ret();
+            }
+            Ty::String => {
+                let value = self.string_literal("")?;
+                self.asm.reg(Op::Mov, 0, value);
+                self.asm.ret();
+            }
+            Ty::Any
+            | Ty::Object(_)
+            | Ty::Array(_)
+            | Ty::Named(_)
+            | Ty::Class(_)
+            | Ty::Enum(_)
+            | Ty::Applied { .. }
+            | Ty::Union(_)
+            | Ty::Function { .. } => {
+                let _ = span;
+                self.asm.trap(0);
+            }
+            Ty::Null => {
+                self.asm.const_null(0);
+                self.asm.ret();
+            }
+            Ty::Undefined => {
+                self.asm.const_unit(0);
+                self.asm.ret();
+            }
+            Ty::Generic(_) | Ty::Intersection(_) => {
+                self.asm.trap(0);
+            }
+        }
+        Ok(())
+    }
+
+    fn const_bool(&mut self, dest: u8, value: bool) -> Result<(), Error> {
+        let scratch = self.alloc_temp()?;
+        self.asm.const_i32(scratch, if value { 0 } else { 1 });
+        self.asm.reg(Op::I32Eqz, dest, scratch);
+        self.temps -= 1;
+        Ok(())
+    }
+
+    fn bool_not(&mut self, dest: u8, value: u8) -> Result<(), Error> {
+        let truth = self.alloc_temp()?;
+        self.const_bool(truth, true)?;
+        let falsity = self.alloc_temp()?;
+        self.const_bool(falsity, false)?;
+        self.asm.select(dest, value, falsity, truth);
+        Ok(())
+    }
+
+    fn bool_equality(&mut self, dest: u8, a: u8, b: u8, equal: bool) -> Result<(), Error> {
+        let truth = self.alloc_temp()?;
+        self.const_bool(truth, true)?;
+        let falsity = self.alloc_temp()?;
+        self.const_bool(falsity, false)?;
+        let not_b = self.alloc_temp()?;
+        self.asm.select(not_b, b, falsity, truth);
+        if equal {
+            self.asm.select(dest, a, b, not_b);
+        } else {
+            self.asm.select(dest, a, not_b, b);
+        }
+        Ok(())
+    }
+
+    fn string_literal(&mut self, value: &str) -> Result<u8, Error> {
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (offset, length) = self.ctx.data.intern(value);
+        let offset_reg = self.alloc_temp()?;
+        self.asm.const_i32(
+            offset_reg,
+            i32::try_from(offset).map_err(|_| Error::plain("module string data exceeds 2 GiB"))?,
+        );
+        let length_reg = self.alloc_temp()?;
+        self.asm.const_i32(
+            length_reg,
+            i32::try_from(length).map_err(|_| Error::plain("string literal exceeds 2 GiB"))?,
+        );
+        self.asm.string_new(dest, offset_reg, length_reg);
+        self.temps = mark + 1;
+        Ok(dest)
+    }
+
+    // ---- variables -------------------------------------------------------
+
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: &Ty,
+        value: u8,
+        mutable: bool,
+    ) -> Result<(), Error> {
+        match pattern {
+            Pattern::Name(name, span) => self
+                .define_value(name, ty.clone(), mutable, value)
+                .map_err(|error| Error::at(span.line, span.column, error.message)),
+            Pattern::Object { fields, rest, span } => {
+                let object_ty = self.resolve(ty)?;
+                let Ty::Object(object_fields) = &object_ty else {
+                    return Err(Error::new(
+                        *span,
+                        format!("cannot destructure {}", object_ty.name()),
+                    ));
+                };
+                for (name, pattern, field_span) in fields {
+                    let Some((index, field_ty)) = self.types.field(&object_ty, name) else {
+                        return Err(Error::new(
+                            *field_span,
+                            format!("type {} has no field '{name}'", object_ty.name()),
+                        ));
+                    };
+                    let field = self.alloc_temp()?;
+                    self.asm.struct_get(field, value, index as u16);
+                    self.bind_pattern(pattern, &field_ty, field, mutable)?;
+                }
+                if let Some(rest) = rest {
+                    let rest_fields: Vec<Field> = object_fields
+                        .iter()
+                        .filter(|field| !fields.iter().any(|(name, _, _)| name == &field.name))
+                        .cloned()
+                        .collect();
+                    let rest_ty = Ty::Object(rest_fields.clone());
+                    let type_index = self.ctx.struct_type(rest_fields.len())?;
+                    let rest_value = self.alloc_temp()?;
+                    self.asm.struct_new(rest_value, type_index);
+                    for (index, field) in rest_fields.iter().enumerate() {
+                        let source = object_fields
+                            .iter()
+                            .position(|candidate| candidate.name == field.name)
+                            .expect("rest field");
+                        let item = self.alloc_temp()?;
+                        self.asm.struct_get(item, value, source as u16);
+                        self.asm.struct_set(rest_value, item, index as u16);
+                    }
+                    self.bind_pattern(rest, &rest_ty, rest_value, mutable)?;
+                }
+                Ok(())
+            }
+            Pattern::Array {
+                elements,
+                rest,
+                span,
+            } => {
+                let array_ty = self.resolve(ty)?;
+                let element_ty = match &array_ty {
+                    Ty::Array(element) => (**element).clone(),
+                    Ty::Any => Ty::Any,
+                    other => {
+                        return Err(Error::new(
+                            *span,
+                            format!("cannot destructure {}", other.name()),
+                        ));
+                    }
+                };
+                for (index, pattern) in elements.iter().enumerate() {
+                    let index_reg = self.alloc_temp()?;
+                    self.asm.const_i32(index_reg, index as i32);
+                    let element = self.alloc_temp()?;
+                    self.asm.array_get(element, value, index_reg);
+                    self.bind_pattern(pattern, &element_ty, element, mutable)?;
+                }
+                if let Some(rest) = rest {
+                    let length = self.alloc_temp()?;
+                    self.asm.array_len(length, value);
+                    let start = self.alloc_temp()?;
+                    self.asm.const_i32(start, elements.len() as i32);
+                    let rest_len = self.alloc_temp()?;
+                    self.asm.reg3(Op::I32Sub, rest_len, length, start);
+                    let rest_value = self.alloc_temp()?;
+                    self.asm.array_new(rest_value, rest_len, 0);
+                    let write_index = self.alloc_temp()?;
+                    self.asm.const_i32(write_index, 0);
+                    let loop_start = self.fresh_label("destructure_rest");
+                    let loop_end = self.fresh_label("destructure_rest_end");
+                    self.asm.label(&loop_start);
+                    let condition = self.alloc_temp()?;
+                    self.asm.reg3(Op::I32LtS, condition, write_index, rest_len);
+                    self.asm.br_if_not(condition, &loop_end);
+                    let read_index = self.alloc_temp()?;
+                    self.asm.reg3(Op::I32Add, read_index, write_index, start);
+                    let item = self.alloc_temp()?;
+                    self.asm.array_get(item, value, read_index);
+                    self.asm.array_set(rest_value, write_index, item);
+                    let one = self.alloc_temp()?;
+                    self.asm.const_i32(one, 1);
+                    self.asm.reg3(Op::I32Add, write_index, write_index, one);
+                    self.asm.jump(&loop_start);
+                    self.asm.label(&loop_end);
+                    self.bind_pattern(rest, &Ty::Array(Box::new(element_ty)), rest_value, mutable)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn define_value(&mut self, name: &str, ty: Ty, mutable: bool, value: u8) -> Result<(), Error> {
+        let boxed = self.boxed.contains(name);
+        if boxed {
+            let type_index = self.ctx.struct_type(1)?;
+            let box_reg = self.alloc_local()?;
+            self.asm.struct_new(box_reg, type_index);
+            self.asm.struct_set(box_reg, value, 0);
+            self.define(
+                name,
+                Var {
+                    reg: box_reg,
+                    ty,
+                    mutable,
+                    boxed: true,
+                },
+            )
+        } else {
+            let reg = self.alloc_local()?;
+            self.asm.reg(Op::Mov, reg, value);
+            self.define(
+                name,
+                Var {
+                    reg,
+                    ty,
+                    mutable,
+                    boxed: false,
+                },
+            )
+        }
+    }
+
+    fn read_var(&mut self, var: &Var) -> Result<(u8, Ty), Error> {
+        let dest = self.alloc_temp()?;
+        if var.boxed {
+            self.asm.struct_get(dest, var.reg, 0);
+        } else {
+            self.asm.reg(Op::Mov, dest, var.reg);
+        }
+        Ok((dest, var.ty.clone()))
+    }
+
+    fn write_var(&mut self, var: &mut Var, value: u8) -> Result<(), Error> {
+        if var.boxed {
+            self.asm.struct_set(var.reg, value, 0);
+        } else {
+            self.asm.reg(Op::Mov, var.reg, value);
+        }
+        Ok(())
+    }
+
+    fn define(&mut self, name: &str, var: Var) -> Result<(), Error> {
+        if self.scopes.last().expect("scope exists").contains_key(name) {
+            return Err(Error::plain(format!(
+                "'{name}' is already defined in this scope"
+            )));
+        }
+        self.scopes
+            .last_mut()
+            .expect("scope exists")
+            .insert(name.to_string(), var);
+        Ok(())
+    }
+
+    fn lookup_optional(&self, name: &str) -> Option<Var> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(var) = scope.get(name) {
+                return Some(var.clone());
+            }
+        }
+        None
+    }
+
+    fn lookup(&self, name: &str, span: Span) -> Result<Var, Error> {
+        self.lookup_optional(name)
+            .ok_or_else(|| Error::new(span, format!("unknown variable '{name}'")))
+    }
+
+    fn field(&self, ty: &Ty, name: &str, span: Span) -> Result<(usize, Ty), Error> {
+        self.types
+            .field(ty, name)
+            .ok_or_else(|| Error::new(span, format!("type {} has no field '{name}'", ty.name())))
+    }
+
+    fn expect_type(&self, actual: &Ty, expected: &Ty, span: Span, what: &str) -> Result<(), Error> {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(Error::new(
+                span,
+                format!(
+                    "{what} must be {}, but it is {}",
+                    expected.name(),
+                    actual.name()
+                ),
+            ))
+        }
+    }
+
+    fn check_assign(&self, from: &Ty, to: &Ty, span: Span, what: &str) -> Result<(), Error> {
+        self.types
+            .assignable(from, to)
+            .map_err(|reason| Error::new(span, format!("{what}: {reason}")))
+    }
+
+    fn coerce(&mut self, reg: u8, from: &Ty, to: &Ty) -> Result<u8, Error> {
+        let from = self.resolve(from)?;
+        let to = self.resolve(to)?;
+        if from == to || matches!(to, Ty::Any) || matches!(from, Ty::Any) {
+            return Ok(reg);
+        }
+        if to.is_nullish() || from.is_nullish() {
+            return Ok(reg);
+        }
+        match (&from, &to) {
+            (Ty::Object(from_fields), Ty::Object(to_fields)) => {
+                if shape_equal(from_fields, to_fields) {
+                    return Ok(reg);
+                }
+                let mark = self.temps;
+                let type_index = self.ctx.struct_type(to_fields.len())?;
+                let dest = self.alloc_temp()?;
+                self.asm.struct_new(dest, type_index);
+                for (index, field) in to_fields.iter().enumerate() {
+                    let source = from_fields
+                        .iter()
+                        .position(|candidate| candidate.name == field.name)
+                        .ok_or_else(|| {
+                            Error::plain(format!(
+                                "cannot reshape object: missing field '{}'",
+                                field.name
+                            ))
+                        })?;
+                    let source_ty = from_fields[source].ty.clone();
+                    let target_ty = field.ty.clone();
+                    let value = self.alloc_temp()?;
+                    self.asm.struct_get(value, reg, source as u16);
+                    let value = self.coerce(value, &source_ty, &target_ty)?;
+                    self.asm.struct_set(dest, value, index as u16);
+                    self.temps = mark + 1;
+                }
+                Ok(dest)
+            }
+            (Ty::Array(_), Ty::Array(_)) => Ok(reg),
+            (Ty::Class(_), Ty::Class(_)) | (Ty::Enum(_), Ty::Enum(_)) => Ok(reg),
+            (Ty::Function { .. }, Ty::Function { .. }) => Ok(reg),
+            (Ty::Applied { .. }, Ty::Applied { .. }) => Ok(reg),
+            (_, Ty::Union(_)) | (Ty::Union(_), _) => Ok(reg),
+            _ => Err(Error::plain(format!(
+                "cannot coerce {} to {}",
+                from.name(),
+                to.name()
+            ))),
+        }
+    }
+
+    fn alloc_local(&mut self) -> Result<u8, Error> {
+        if self.next_local >= LOCAL_END {
+            return Err(Error::plain(
+                "too many local variables in one function; split the function or reduce nesting",
+            ));
+        }
+        let reg = self.next_local;
+        self.next_local += 1;
+        Ok(reg)
+    }
+
+    fn alloc_temp(&mut self) -> Result<u8, Error> {
+        if self.temps >= TEMP_COUNT {
+            return Err(Error::plain(
+                "expression is too complex; split it into smaller steps",
+            ));
+        }
+        let reg = TEMP_BASE + self.temps;
+        self.temps += 1;
+        Ok(reg)
+    }
+
+    fn fresh_label(&mut self, prefix: &str) -> String {
+        self.labels += 1;
+        format!("{prefix}_{}", self.labels)
+    }
+
+    fn infer_expr_type(&self, expression: &Expr) -> Option<Ty> {
+        match expression {
+            Expr::Var(name, _) => self.lookup_optional(name).map(|var| var.ty),
+            Expr::Member { object, name, .. } | Expr::OptionalMember { object, name, .. } => {
+                let object_ty = self.infer_expr_type(object)?;
+                let object_ty = self.types.resolve(&object_ty).ok()?;
+                self.types.field(&object_ty, name).map(|(_, ty)| ty)
+            }
+            Expr::Index { object, .. } => {
+                let object_ty = self.infer_expr_type(object)?;
+                let object_ty = self.types.resolve(&object_ty).ok()?;
+                match object_ty {
+                    Ty::Array(element) => Some(*element),
+                    Ty::Applied { name, args } if name == "Map" => {
+                        Some(args.get(1).cloned().unwrap_or(Ty::Any))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Closure { .. } => None,
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ObjectPart {
+    Field(String, Expr, Span),
+    Spread(Expr),
+}
+
+fn flatten_object_parts(entries: &[ObjectEntry], out: &mut Vec<ObjectPart>) -> Result<(), Error> {
+    for entry in entries {
+        match entry {
+            ObjectEntry::Field { name, value, span } => {
+                out.push(ObjectPart::Field(name.clone(), value.clone(), *span))
+            }
+            ObjectEntry::Spread { value, span } => match value {
+                Expr::Object(inner, _) => flatten_object_parts(inner, out)?,
+                _ => {
+                    let _ = span;
+                    out.push(ObjectPart::Spread(value.clone()));
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn non_nullish(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Null | Ty::Undefined => None,
+        Ty::Union(parts) => {
+            let non: Vec<Ty> = parts.iter().filter_map(non_nullish).collect();
+            match non.len() {
+                0 => None,
+                1 => non.into_iter().next(),
+                _ => Some(Ty::Union(non)),
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
+fn nullish_result(left: &Ty, right: &Ty) -> Ty {
+    match non_nullish(left) {
+        None => right.clone(),
+        Some(left) => {
+            if &left == right {
+                left
+            } else {
+                Ty::Union(vec![left, right.clone()])
+            }
+        }
+    }
+}
+
+fn shape_equal(left: &[Field], right: &[Field]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| a.name == b.name && a.ty == b.ty)
+}
+
+fn value_span(arg: &CallArg) -> Span {
+    match arg {
+        CallArg::Value(value) | CallArg::Spread(value, _) => value.span(),
+    }
+}
