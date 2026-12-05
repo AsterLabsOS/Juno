@@ -8,6 +8,8 @@ pub const MAGIC: &[u8; 4] = b"AVM1";
 pub const VERSION_MAJOR: u16 = 1;
 pub const VERSION_MINOR: u16 = 0;
 pub const NO_ENTRY: u32 = u32::MAX;
+/// The module uses the Juno managed object heap and its collector.
+pub const FLAG_MANAGED_HEAP: u32 = 0x08;
 
 const MAX_SECTIONS: usize = 64;
 const MAX_TYPES: usize = 65_535;
@@ -85,6 +87,8 @@ pub struct Module {
     pub data: Vec<DataSegment>,
     pub memory_initial_pages: u32,
     pub memory_max_pages: u32,
+    /// Managed (Juno) object heap versus a foreign runtime's own memory.
+    pub managed_heap: bool,
     pub entry_function: Option<u32>,
 }
 
@@ -206,9 +210,10 @@ impl Module {
             return Err(ModuleError::BadVersion(version_major));
         }
         let flags = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if flags & !0x07 != 0 || flags & 0x18 != 0 {
+        if flags & !0x0F != 0 || flags & 0x10 != 0 {
             return Err(ModuleError::UnsupportedFlags(flags));
         }
+        let managed_heap = flags & FLAG_MANAGED_HEAP != 0;
         let section_count =
             u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
         if section_count > MAX_SECTIONS {
@@ -262,6 +267,7 @@ impl Module {
             data: Vec::new(),
             memory_initial_pages: 0,
             memory_max_pages: 0,
+            managed_heap,
             entry_function: if entry_raw == NO_ENTRY {
                 None
             } else {

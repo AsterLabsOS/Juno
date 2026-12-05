@@ -391,6 +391,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
     let initial_pages = data.len().div_ceil(PAGE_SIZE).max(1) as u32;
     let max_pages = initial_pages.max(4);
     ctx.builder.memory(initial_pages, max_pages);
+    ctx.builder.managed_heap();
     ctx.builder.data(data);
 
     let mut exports = Vec::new();

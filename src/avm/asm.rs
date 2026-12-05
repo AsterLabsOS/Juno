@@ -338,6 +338,7 @@ pub struct ModuleBuilder {
     codes: Vec<Option<Vec<u8>>>,
     data: Vec<(u32, Vec<u8>)>,
     memory: (u32, u32),
+    flags: u32,
 }
 
 impl Default for ModuleBuilder {
@@ -356,7 +357,13 @@ impl ModuleBuilder {
             codes: Vec::new(),
             data: Vec::new(),
             memory: (0, 0),
+            flags: 0,
         }
+    }
+
+    /// Mark this module as using the Juno managed object heap.
+    pub fn managed_heap(&mut self) {
+        self.flags |= crate::avm::format::FLAG_MANAGED_HEAP;
     }
 
     pub fn type_function(&mut self, params: &[Type], result: Option<Type>) -> u32 {
@@ -510,7 +517,7 @@ impl ModuleBuilder {
         file.extend_from_slice(MAGIC);
         put_u16(&mut file, VERSION_MAJOR);
         put_u16(&mut file, VERSION_MINOR);
-        put_u32(&mut file, 0);
+        put_u32(&mut file, self.flags);
         put_u32(&mut file, sections.len() as u32);
         put_u64(&mut file, 0); // patched
         put_u32(&mut file, NO_ENTRY);
