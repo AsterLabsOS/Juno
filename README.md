@@ -254,11 +254,12 @@ continue to compile while they migrate to `function` and lowercase types.
 ## Current limits
 
 - Aster is the only target.
-- Packages using nullish values, maps, closures, async functions, exceptions,
-  template literals, or rest/default parameters require the VM extensions in
-  [docs/targets.md](docs/targets.md).
+- Packages using nullish values, maps, closures, async functions, task
+  cancellation, exceptions, template literals, or rest/default parameters require
+  the VM extensions in [docs/targets.md](docs/targets.md).
 - Generic functions and classes are monomorphised for concrete type arguments;
-  uninferable generic parameters fall back to `any`.
+  uninferable generic parameters fall back to `any`. Exported generic functions
+  are erased to `any`.
 - Non-arrow function expressions use dynamic `this`; the VM extension is in
   [docs/targets.md](docs/targets.md).
 - A function has a bounded local-register budget; split complex functions into

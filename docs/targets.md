@@ -172,6 +172,21 @@ verifier's branch-target resolution (`is_branch`).
 | `I32Pow` | `0xCB` | none |
 | `I64Pow` | `0xCC` | none |
 | `F64Pow` | `0xCD` | none |
+| `CancelTask` | `0xCE` | none |
+| `IsTaskCancelled` | `0xCF` | none |
+
+### Task cancellation
+
+`CancelTask rd, ra` requests cancellation of task `ra` and writes whether the
+request was accepted. `IsTaskCancelled rd, ra` reports whether cancellation was
+requested. Cancellation is cooperative and per task:
+
+- cancelling a completed task is a no-op and writes `false`;
+- cancelling a running task marks it and writes `true`;
+- `Await` on a task that was cancelled before completion raises a cancellable
+  cancellation value through the normal exception handler;
+- a task that observes cancellation while running should stop at its next
+  `await` or explicit check.
 
 ## Call arity
 

@@ -308,6 +308,7 @@ pub struct ClassDecl {
     pub name: String,
     pub type_params: Vec<String>,
     pub base: Option<String>,
+    pub base_args: Vec<Ty>,
     pub implements: Vec<Ty>,
     pub fields: Vec<ClassField>,
     pub constructor: Option<Function>,

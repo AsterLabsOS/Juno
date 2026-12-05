@@ -470,6 +470,21 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let mut base_args = Vec::new();
+        if base.is_some() && self.eat(&TokenKind::Lt) {
+            if !matches!(self.peek(), TokenKind::Gt) {
+                loop {
+                    base_args.push(self.type_expr()?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                    if matches!(self.peek(), TokenKind::Gt) {
+                        break;
+                    }
+                }
+            }
+            self.expect_type_gt("`>` after base class type arguments")?;
+        }
         let mut implements = Vec::new();
         if self.eat(&TokenKind::Implements) {
             loop {
@@ -561,6 +576,7 @@ impl<'a> Parser<'a> {
             name,
             type_params,
             base,
+            base_args,
             implements,
             fields,
             constructor,

@@ -1387,6 +1387,87 @@ fn compiles_index_operator_overloads() {
     assert!(parsed_module(&compiled).export("main").is_some());
 }
 
+#[test]
+fn with_fields_extend_into_closures() {
+    let source = "
+        type Point = { x: number, y: number };
+
+        export function main(): number {
+            const point: Point = { x: 4, y: 2 };
+            with (point) {
+                const read = (): number => x + y;
+                const bump = (): number => {
+                    x = x + 1;
+                    return x;
+                };
+                const nested = (): () => number => (): number => x;
+                return read() + bump() + nested()();
+            }
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn exports_generic_functions() {
+    let source = "
+        export function identity<T>(value: T): T { return value; }
+
+        export function main(): number {
+            return identity(3);
+        }
+    ";
+    let compiled = compile(source);
+    let module = parsed_module(&compiled);
+    assert!(module.export("identity").is_some());
+    assert!(module.export("main").is_some());
+}
+
+#[test]
+fn compiles_generic_base_class_specializations() {
+    let source = "
+        class Base<T> {
+            value: T;
+            constructor(value: T) { this.value = value; }
+            get(): T { return this.value; }
+        }
+
+        class NumberBox extends Base<number> {
+            constructor(value: number) { super(value); }
+        }
+
+        class GenericBox<T> extends Base<T> {
+            constructor(value: T) { super(value); }
+        }
+
+        export function main(): number {
+            const numberBox = new NumberBox(4);
+            const genericBox = new GenericBox<number>(5);
+            return numberBox.get() + genericBox.get();
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn compiles_task_cancellation_methods() {
+    let source = "
+        async function work(): number { return 1; }
+
+        export function main(): number {
+            const task = work();
+            const wasCancelled = task.isCancelled();
+            const cancelled = task.cancel();
+            if (wasCancelled) { return 1; }
+            return cancelled ? 2 : 0;
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
 fn unique() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

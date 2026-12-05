@@ -60,6 +60,23 @@ const value = cell.get();
 Each concrete argument list produces a specialized class layout and method set.
 Type arguments can be inferred from constructor arguments when omitted.
 
+A class can inherit a generic specialization:
+
+```juno
+class Base<T> {
+  value: T;
+  constructor(value: T) { this.value = value; }
+}
+
+class NumberBox extends Base<number> {
+  constructor(value: number) { super(value); }
+}
+
+class GenericBox<T> extends Base<T> {
+  constructor(value: T) { super(value); }
+}
+```
+
 ## Enums
 
 Simple enum:

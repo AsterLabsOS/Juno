@@ -110,6 +110,30 @@ async function run(): number {
 Async functions are compiled to normal AVM functions plus `Spawn`/`Await`
 operations. The VM owns task scheduling.
 
+## Cancellation
+
+Tasks expose `cancel()` and `isCancelled()`:
+
+```juno
+async function work(): number {
+  return 1;
+}
+
+export function main(): number {
+  const task = work();
+  if (task.isCancelled()) {
+    return 0;
+  }
+  task.cancel();
+  return 1;
+}
+```
+
+Cancellation is cooperative. `cancel()` requests cancellation, `isCancelled()`
+reports the request, cancelling a completed task is a no-op, and awaiting a task
+that was cancelled before completion raises through the normal exception path.
+The VM opcode contract is in [Targets](targets.md#task-cancellation).
+
 ## Exceptions
 
 ```juno

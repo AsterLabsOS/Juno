@@ -147,8 +147,8 @@ with (point) {
 ```
 
 Inside the block, an unqualified name resolves to a field of the object when no
-lexical binding exists. `with` is intentionally limited; it does not extend into
-closures created inside the block.
+lexical binding exists. Closures created inside the block capture the with object,
+so the same field resolution applies inside them too.
 
 ## `throw` / `try` / `catch` / `finally`
 

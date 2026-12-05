@@ -206,6 +206,8 @@ pub enum Op {
     I32Pow = 0xCB,
     I64Pow = 0xCC,
     F64Pow = 0xCD,
+    CancelTask = 0xCE,
+    IsTaskCancelled = 0xCF,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -420,6 +422,8 @@ impl Op {
             0xCB => Self::I32Pow,
             0xCC => Self::I64Pow,
             0xCD => Self::F64Pow,
+            0xCE => Self::CancelTask,
+            0xCF => Self::IsTaskCancelled,
             _ => return None,
         })
     }

@@ -48,7 +48,7 @@ impl TypeTable {
         let class_names: Vec<String> = classes.keys().cloned().collect();
         for name in class_names {
             let mut seen = Vec::new();
-            let fields = merge_class_fields(&classes, &name, &mut seen)?;
+            let fields = merge_class_fields_env(&classes, &name, &BTreeMap::new(), &mut seen)?;
             class_fields.insert(name, fields);
         }
         let mut enums = BTreeMap::new();
@@ -150,8 +150,6 @@ impl TypeTable {
         if self.specialized_classes.borrow().contains_key(mangled) {
             return Ok(());
         }
-        let mut seen = Vec::new();
-        let raw = merge_class_fields(&self.classes, name, &mut seen)?;
         let mut env = BTreeMap::new();
         if let Some(class) = self.classes.get(name) {
             if class.type_params.len() != args.len() {
@@ -169,6 +167,8 @@ impl TypeTable {
                 env.insert(param.clone(), arg.clone());
             }
         }
+        let mut seen = Vec::new();
+        let raw = merge_class_fields_env(&self.classes, name, &env, &mut seen)?;
         let mut fields = Vec::with_capacity(raw.len());
         for field in raw {
             fields.push(Field {
@@ -771,9 +771,10 @@ pub fn class_type_name(name: &str, args: &[Ty]) -> String {
     format!("{name}<{inner}>")
 }
 
-fn merge_class_fields(
+fn merge_class_fields_env(
     classes: &BTreeMap<String, ClassDecl>,
     name: &str,
+    env: &BTreeMap<String, Ty>,
     seen: &mut Vec<String>,
 ) -> Result<Vec<Field>, Error> {
     if seen.iter().any(|item| item == name) {
@@ -785,8 +786,36 @@ fn merge_class_fields(
         .get(name)
         .ok_or_else(|| Error::plain(format!("unknown class '{name}'")))?;
     seen.push(name.to_string());
-    let mut fields = if let Some(base) = &class.base {
-        merge_class_fields(classes, base, seen)?
+    let mut fields = if let Some(base_name) = &class.base {
+        let base_class = classes
+            .get(base_name)
+            .ok_or_else(|| Error::plain(format!("unknown class '{base_name}'")))?;
+        let mut base_env = BTreeMap::new();
+        if !class.base_args.is_empty() {
+            if class.base_args.len() != base_class.type_params.len() {
+                return Err(Error::new(
+                    class.span,
+                    format!(
+                        "base class '{}' needs {} type arguments, got {}",
+                        base_name,
+                        base_class.type_params.len(),
+                        class.base_args.len()
+                    ),
+                ));
+            }
+            for (param, arg) in base_class.type_params.iter().zip(&class.base_args) {
+                base_env.insert(param.clone(), substitute_type(arg, env));
+            }
+        } else {
+            for param in &base_class.type_params {
+                if let Some(value) = env.get(param) {
+                    base_env.insert(param.clone(), value.clone());
+                } else if class.type_params.is_empty() {
+                    base_env.insert(param.clone(), Ty::Any);
+                }
+            }
+        }
+        merge_class_fields_env(classes, base_name, &base_env, seen)?
     } else {
         Vec::new()
     };
@@ -804,7 +833,7 @@ fn merge_class_fields(
         }
         fields.push(Field {
             name: field.name.clone(),
-            ty: field.ty.clone(),
+            ty: substitute_type(&field.ty, env),
             optional: false,
             readonly: field.readonly,
             span: field.span,
@@ -812,4 +841,69 @@ fn merge_class_fields(
     }
     fields.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(fields)
+}
+
+fn substitute_type(ty: &Ty, env: &BTreeMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::Named(name) | Ty::Generic(name) => match env.get(name) {
+            Some(value) if value != ty => substitute_type(value, env),
+            _ => ty.clone(),
+        },
+        Ty::Object(fields) => Ty::Object(
+            fields
+                .iter()
+                .map(|field| {
+                    let mut field = field.clone();
+                    field.ty = substitute_type(&field.ty, env);
+                    field
+                })
+                .collect(),
+        ),
+        Ty::Array(element) => Ty::Array(Box::new(substitute_type(element, env))),
+        Ty::Intersection(parts) => Ty::Intersection(
+            parts
+                .iter()
+                .map(|part| substitute_type(part, env))
+                .collect(),
+        ),
+        Ty::Union(parts) => Ty::Union(
+            parts
+                .iter()
+                .map(|part| substitute_type(part, env))
+                .collect(),
+        ),
+        Ty::Applied { name, args } => Ty::Applied {
+            name: name.clone(),
+            args: args.iter().map(|arg| substitute_type(arg, env)).collect(),
+        },
+        Ty::Function {
+            params,
+            ret,
+            dynamic_this,
+        } => Ty::Function {
+            params: params
+                .iter()
+                .map(|param| substitute_type(param, env))
+                .collect(),
+            ret: Box::new(substitute_type(ret, env)),
+            dynamic_this: *dynamic_this,
+        },
+        Ty::Conditional {
+            check,
+            extends,
+            then_ty,
+            else_ty,
+        } => Ty::Conditional {
+            check: Box::new(substitute_type(check, env)),
+            extends: Box::new(substitute_type(extends, env)),
+            then_ty: Box::new(substitute_type(then_ty, env)),
+            else_ty: Box::new(substitute_type(else_ty, env)),
+        },
+        Ty::Mapped { param, keys, value } => Ty::Mapped {
+            param: param.clone(),
+            keys: Box::new(substitute_type(keys, env)),
+            value: Box::new(substitute_type(value, env)),
+        },
+        _ => ty.clone(),
+    }
 }

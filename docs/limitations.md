@@ -5,12 +5,15 @@ items are listed explicitly so nothing is implied that the compiler does not do.
 
 ## Still deferred
 
-- A generic function cannot be exported directly. Export a concrete wrapper.
-- `with (object) { ... }` does not extend into closures created inside the block.
-- A generic class cannot inherit from another generic class specialization.
-  Specialize the base class first or use composition.
-- Async cancellation and structured-concurrency policy are defined by the VM;
-  the compiler emits spawn/await operations.
+- A generic base class inherited without explicit type arguments relies on matching
+  type-parameter names. Write `extends Base<T>` or `extends Base<number>` when the
+  names differ.
+- Exported generic functions are compiled once with every type parameter erased
+  to `any`. A body that needs a concrete representation should export a concrete
+  wrapper instead.
+- Async cancellation semantics are implemented by the compiler and documented in
+  [Targets](targets.md#task-cancellation), but require the VM cancellation
+  opcodes.
 
 ## Implemented but deliberately simple
 
@@ -19,6 +22,9 @@ items are listed explicitly so nothing is implied that the compiler does not do.
   uninferable parameter falls back to `any`.
 - Generic classes are monomorphised for `new Box<T>(...)` and `Box<T>`
   annotations. A generic class name used without type arguments is not a value.
+- Generic inheritance supports concrete or parameterized base specializations:
+  `extends Base<number>` and `extends Base<T>` both build a specialized base
+  layout and method set.
 - Function and method decorators wrap the closure built from the body per call.
   Class decorators receive the instance once per construction.
 - Rest-parameter decorators forward the fixed arguments plus the rest array as a
@@ -32,6 +38,9 @@ items are listed explicitly so nothing is implied that the compiler does not do.
   parameter (`function (this: T, ...)`) to make field access statically typed.
   Function types can spell the convention as `(this: T, params) => R`.
   Arrow functions keep lexical `this`.
+- `with (object) { ... }` resolves unqualified names to object fields, including
+  inside closures created in the block. The with object is captured into the
+  closure environment.
 - Operators can be overloaded on classes with `operator +`, `operator ==`,
   `operator -` (unary and binary), `operator !`, `operator ~`, `operator []` /
   `operator []=`, and the other binary operators. `!=` falls back to
@@ -66,7 +75,7 @@ items are listed explicitly so nothing is implied that the compiler does not do.
 - Aster is the only target.
 - Packages using the newer operations require the VM extensions in
   [Targets](targets.md): nullish values, maps, closures, async, exceptions,
-  template conversion, dynamic arguments, and exponentiation.
+  task cancellation, template conversion, dynamic arguments, and exponentiation.
 - Defaults and rest parameters require relaxed call arity in the VM.
 - The current OS heap may be append-only until the VM collector lands.
 - No debugger integration or source maps yet.

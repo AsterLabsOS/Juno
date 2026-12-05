@@ -62,6 +62,7 @@ struct ClosureInfo {
     this_ty: Option<Ty>,
     captures: Vec<String>,
     capture_types: BTreeMap<String, Ty>,
+    with_captures: Vec<(String, Ty)>,
     env: BTreeMap<String, Ty>,
     compiled: bool,
     registered: bool,
@@ -140,6 +141,11 @@ enum CallTarget {
         method: String,
         args: Vec<CallArg>,
     },
+    AsyncMethod {
+        object: Expr,
+        method: String,
+        args: Vec<CallArg>,
+    },
     EnumConstruct {
         enum_name: String,
         variant: String,
@@ -186,7 +192,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                 "extern functions are only allowed in SDK files",
             ));
         }
-        if !function.type_params.is_empty() {
+        if !function.type_params.is_empty() && !function.exported {
             continue;
         }
         if functions.contains_key(&function.name) {
@@ -332,7 +338,7 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
     ctx.register_imports(program, sdk, &types)?;
 
     for function in &program.functions {
-        if !function.type_params.is_empty() {
+        if !function.type_params.is_empty() && !function.exported {
             continue;
         }
         let info = ctx.functions[&function.name].clone();
@@ -385,14 +391,16 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
     let mut exports = Vec::new();
     for function in &program.functions {
         if function.exported {
-            if !function.type_params.is_empty() {
-                return Err(Error::new(
+            let info = ctx.functions.get(&function.name).ok_or_else(|| {
+                Error::new(
                     function.span,
-                    "a generic function cannot be exported directly; export a concrete wrapper",
-                ));
-            }
-            ctx.builder
-                .export(&function.name, ctx.functions[&function.name].index);
+                    format!(
+                        "generic function '{}' could not be exported; its body is not valid for `any`",
+                        function.name
+                    ),
+                )
+            })?;
+            ctx.builder.export(&function.name, info.index);
             exports.push(function.name.clone());
         }
     }
@@ -499,7 +507,13 @@ fn register_classes(
             let ready = class
                 .base
                 .as_ref()
-                .map(|base| built.contains(base))
+                .map(|base| {
+                    built.contains(base)
+                        || types
+                            .class(base)
+                            .map(|decl| !decl.type_params.is_empty())
+                            .unwrap_or(false)
+                })
                 .unwrap_or(true);
             if !ready {
                 index += 1;
@@ -524,6 +538,74 @@ fn register_classes(
         }
     }
     Ok(())
+}
+
+type BaseClassInfo = (String, String, BTreeMap<String, Ty>);
+
+fn class_base_info(
+    types: &TypeTable,
+    class: &ClassDecl,
+    env: &BTreeMap<String, Ty>,
+) -> Result<Option<BaseClassInfo>, Error> {
+    let Some(base_name) = &class.base else {
+        return Ok(None);
+    };
+    let Some(base_class) = types.class(base_name) else {
+        return Ok(Some((
+            base_name.clone(),
+            base_name.clone(),
+            BTreeMap::new(),
+        )));
+    };
+    if base_class.type_params.is_empty() {
+        return Ok(Some((
+            base_name.clone(),
+            base_name.clone(),
+            BTreeMap::new(),
+        )));
+    }
+    let mut base_env = BTreeMap::new();
+    let args = if class.base_args.is_empty() {
+        let mut args = Vec::new();
+        for param in &base_class.type_params {
+            args.push(env.get(param).cloned().unwrap_or(Ty::Any));
+        }
+        args
+    } else {
+        class
+            .base_args
+            .iter()
+            .map(|ty| types.resolve_with(ty, env))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if args.len() != base_class.type_params.len() {
+        return Err(Error::new(
+            class.span,
+            format!(
+                "base class '{}' needs {} type arguments, got {}",
+                base_name,
+                base_class.type_params.len(),
+                args.len()
+            ),
+        ));
+    }
+    for (param, arg) in base_class.type_params.iter().zip(&args) {
+        base_env.insert(param.clone(), arg.clone());
+    }
+    let runtime = match types.specialize_class(base_name, &args)? {
+        Ty::Class(name) => name,
+        other => other.name(),
+    };
+    Ok(Some((base_name.clone(), runtime, base_env)))
+}
+
+fn renumber_class_closures(class: &mut ClassDecl, next: &mut usize) {
+    if let Some(constructor) = &mut class.constructor {
+        renumber_closures(constructor, next);
+    }
+    for method in &mut class.methods {
+        renumber_closures(method, next);
+    }
 }
 
 fn build_class(
@@ -567,15 +649,30 @@ fn build_class(
         .type_function(&avm_types(&new_params), Some(Type::AnyRef));
     let new_function = ctx.builder.function(new_signature, REGISTER_COUNT);
 
+    let base_info = class_base_info(types, class, env)?;
+    if let Some((base_source, base_runtime, base_env)) = &base_info
+        && !ctx.classes.contains_key(base_runtime)
+    {
+        let mut base_decl = ctx
+            .class_decls
+            .get(base_source)
+            .cloned()
+            .ok_or_else(|| Error::plain(format!("unknown class '{base_source}'")))?;
+        let mut next = ctx.next_closure_id;
+        renumber_class_closures(&mut base_decl, &mut next);
+        ctx.next_closure_id = next;
+        build_class(ctx, &base_decl, types, base_runtime, base_env, true)?;
+    }
+
     let mut methods = BTreeMap::new();
     let mut readonly = BTreeSet::new();
     let mut defaults = BTreeMap::new();
-    if let Some(base) = &class.base
-        && let Some(base_info) = ctx.classes.get(base)
+    if let Some((_, base_runtime, _)) = &base_info
+        && let Some(info) = ctx.classes.get(base_runtime)
     {
-        methods = base_info.methods.clone();
-        readonly = base_info.readonly.clone();
-        defaults = base_info.defaults.clone();
+        methods = info.methods.clone();
+        readonly = info.readonly.clone();
+        defaults = info.defaults.clone();
     }
     for field in &class.fields {
         if field.readonly {
@@ -603,7 +700,7 @@ fn build_class(
     for method in &class.methods {
         let params = resolve_params(types, &method.params, env)?;
         let ret = types.resolve_with(&method.ret, env)?;
-        let mut signature_params = vec![Ty::Class(class.name.clone())];
+        let mut signature_params = vec![Ty::Class(runtime_name.to_string())];
         signature_params.extend(params.clone());
         let signature = ctx
             .builder
@@ -634,7 +731,7 @@ fn build_class(
             fields,
             defaults,
             readonly,
-            base: class.base.clone(),
+            base: base_info.as_ref().map(|(_, runtime, _)| runtime.clone()),
             constructor: class.constructor.clone(),
             new_function,
             new_params,
@@ -778,10 +875,22 @@ fn compile_closures(
     boxed: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), Error> {
     loop {
+        let parents = closure_parents(&ctx.closures);
+        let available = |id: &usize| {
+            parents
+                .get(id)
+                .map(|parent| {
+                    ctx.closures
+                        .get(parent)
+                        .map(|info| info.compiled)
+                        .unwrap_or(true)
+                })
+                .unwrap_or(true)
+        };
         let pending: Vec<usize> = ctx
             .closures
             .iter()
-            .filter(|(_, info)| !info.compiled && !info.capture_types.is_empty())
+            .filter(|(id, info)| !info.compiled && !info.capture_types.is_empty() && available(id))
             .map(|(id, _)| *id)
             .collect();
         // Closures with no captures are ready immediately too.
@@ -790,7 +899,7 @@ fn compile_closures(
             ready = ctx
                 .closures
                 .iter()
-                .filter(|(_, info)| !info.compiled)
+                .filter(|(id, info)| !info.compiled && available(id))
                 .map(|(id, _)| *id)
                 .collect();
         }
@@ -1263,6 +1372,7 @@ fn free_expr(
                     this_ty: this_ty.clone(),
                     captures: captures.clone(),
                     capture_types: BTreeMap::new(),
+                    with_captures: Vec::new(),
                     env: BTreeMap::new(),
                     compiled: false,
                     registered: false,
@@ -1789,7 +1899,7 @@ struct FnCompiler<'a> {
     labels: Vec<(String, String, Option<String>)>,
     pending_label: Option<String>,
     finally_blocks: Vec<Block>,
-    with_stack: Vec<(u8, Ty)>,
+    with_stack: Vec<(String, Ty)>,
     ret: Ty,
     boxed: BTreeSet<String>,
     env: BTreeMap<String, Ty>,
@@ -2695,7 +2805,7 @@ impl<'a> FnCompiler<'a> {
         if name == "this" {
             return Err(Error::new(span, "`this` is not available here"));
         }
-        if self.ctx.generic_functions.contains_key(name) {
+        if self.ctx.generic_functions.contains_key(name) && !self.ctx.functions.contains_key(name) {
             return Err(Error::new(
                 span,
                 format!("generic function '{name}' needs type arguments at a call site"),
@@ -2740,14 +2850,20 @@ impl<'a> FnCompiler<'a> {
                 },
             ));
         }
-        let with_field = self.with_stack.iter().rev().find_map(|(reg, ty)| {
+        let with_field = self.with_stack.iter().rev().find_map(|(with_name, ty)| {
             self.types
                 .field(ty, name)
-                .map(|(index, field_ty)| (*reg, index, field_ty))
+                .map(|(index, field_ty)| (with_name.clone(), index, field_ty))
         });
-        if let Some((reg, index, field_ty)) = with_field {
+        if let Some((with_name, index, field_ty)) = with_field {
+            let mark = self.temps;
+            let var = self
+                .lookup_optional(&with_name)
+                .ok_or_else(|| Error::new(span, format!("unknown variable '{with_name}'")))?;
+            let (object_reg, _) = self.read_var(&var)?;
             let dest = self.alloc_temp()?;
-            self.asm.struct_get(dest, reg, index as u16);
+            self.asm.struct_get(dest, object_reg, index as u16);
+            self.temps = mark + 1;
             return Ok((dest, field_ty));
         }
         Err(Error::new(span, format!("unknown variable '{name}'")))
@@ -3231,6 +3347,11 @@ impl<'a> FnCompiler<'a> {
                 method,
                 args,
             } => self.map_method(object, &method, &args, span),
+            CallTarget::AsyncMethod {
+                object,
+                method,
+                args,
+            } => self.async_method(object, &method, &args, span),
             CallTarget::EnumConstruct {
                 enum_name,
                 variant,
@@ -3437,6 +3558,14 @@ impl<'a> FnCompiler<'a> {
                     && map_name == "Map"
                 {
                     return Ok(CallTarget::MapMethod {
+                        object: (**object).clone(),
+                        method: name.clone(),
+                        args: args.to_vec(),
+                    });
+                }
+                if matches!(object_ty, Ty::Applied { ref name, .. } if name == "Task" || name == "Promise")
+                {
+                    return Ok(CallTarget::AsyncMethod {
                         object: (**object).clone(),
                         method: name.clone(),
                         args: args.to_vec(),
@@ -3918,6 +4047,31 @@ impl<'a> FnCompiler<'a> {
         Ok(registers)
     }
 
+    fn async_method(
+        &mut self,
+        object: Expr,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        if !args.is_empty() {
+            return Err(Error::new(
+                span,
+                format!("Task.{method} does not take arguments"),
+            ));
+        }
+        let mark = self.temps;
+        let dest = self.alloc_temp()?;
+        let (object_reg, _) = self.expression(&object)?;
+        match method {
+            "cancel" => self.asm.cancel_task(dest, object_reg),
+            "isCancelled" => self.asm.is_task_cancelled(dest, object_reg),
+            other => return Err(Error::new(span, format!("Task has no method '{other}'"))),
+        }
+        self.temps = mark + 1;
+        Ok((dest, Ty::Bool))
+    }
+
     fn map_method(
         &mut self,
         object: Expr,
@@ -4167,12 +4321,18 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn closure(&mut self, id: usize) -> Result<(u8, Ty), Error> {
-        let info = self
+        let mut info = self
             .ctx
             .closures
             .get(&id)
             .cloned()
             .ok_or_else(|| Error::plain(format!("unknown closure {id}")))?;
+        let with_captures = self.with_stack.clone();
+        for (name, _) in &with_captures {
+            if !info.captures.contains(name) {
+                info.captures.push(name.clone());
+            }
+        }
         let mut capture_types = BTreeMap::new();
         for name in &info.captures {
             let var = self.lookup_optional(name).ok_or_else(|| {
@@ -4188,7 +4348,9 @@ impl<'a> FnCompiler<'a> {
             capture_types.insert(name.clone(), var.ty.clone());
         }
         if let Some(entry) = self.ctx.closures.get_mut(&id) {
+            entry.captures = info.captures.clone();
             entry.capture_types = capture_types;
+            entry.with_captures = with_captures;
         }
         let mark = self.temps;
         let dest = self.alloc_temp()?;
@@ -4374,11 +4536,25 @@ impl<'a> FnCompiler<'a> {
         let (object_reg, object_ty) = self.expression(object)?;
         let object_ty = self.resolve(&object_ty)?;
         let local_mark = self.next_local;
-        let local = self.alloc_local()?;
-        self.asm.reg(Op::Mov, local, object_reg);
-        self.with_stack.push((local, object_ty));
+        let type_index = self.ctx.struct_type(1)?;
+        let box_reg = self.alloc_local()?;
+        self.asm.struct_new(box_reg, type_index);
+        self.asm.struct_set(box_reg, object_reg, 0);
+        let name = format!("__{}", self.fresh_label("with"));
+        self.scopes.push(BTreeMap::new());
+        self.define(
+            &name,
+            Var {
+                reg: box_reg,
+                ty: object_ty.clone(),
+                mutable: false,
+                boxed: true,
+            },
+        )?;
+        self.with_stack.push((name, object_ty));
         let result = self.compile_block(body);
         self.with_stack.pop();
+        self.scopes.pop();
         self.next_local = local_mark;
         result
     }
@@ -4477,14 +4653,21 @@ impl<'a> FnCompiler<'a> {
                     }
                     return Ok(PreparedTarget::Var(var));
                 }
-                for (object, ty) in self.with_stack.iter().rev() {
-                    if let Some((index, field_ty)) = self.types.field(ty, name) {
-                        return Ok(PreparedTarget::Member {
-                            object: *object,
-                            index: index as u16,
-                            ty: field_ty,
-                        });
-                    }
+                let with_field = self.with_stack.iter().rev().find_map(|(with_name, ty)| {
+                    self.types
+                        .field(ty, name)
+                        .map(|(index, field_ty)| (with_name.clone(), index, field_ty))
+                });
+                if let Some((with_name, index, field_ty)) = with_field {
+                    let var = self.lookup_optional(&with_name).ok_or_else(|| {
+                        Error::new(*span, format!("unknown variable '{with_name}'"))
+                    })?;
+                    let (object_reg, _) = self.read_var(&var)?;
+                    return Ok(PreparedTarget::Member {
+                        object: object_reg,
+                        index: index as u16,
+                        ty: field_ty,
+                    });
                 }
                 Err(Error::new(*span, format!("unknown variable '{name}'")))
             }
@@ -5142,6 +5325,13 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn compile_super(&mut self, base: &ClassInfo, args: &[CallArg]) -> Result<(), Error> {
+        let saved = std::mem::replace(&mut self.env, base.env.clone());
+        let result = self.compile_super_inner(base, args);
+        self.env = saved;
+        result
+    }
+
+    fn compile_super_inner(&mut self, base: &ClassInfo, args: &[CallArg]) -> Result<(), Error> {
         let Some(constructor) = &base.constructor else {
             if !args.is_empty() {
                 return Err(Error::plain("the base class has no constructor to call"));
@@ -5278,6 +5468,7 @@ impl<'a> FnCompiler<'a> {
             self.temps = 0;
         }
         self.arg_offset = if info.dynamic_this { 2 } else { 1 };
+        self.with_stack = info.with_captures.clone();
         self.compile_parameters(&info.params)?;
         self.compile_block(&info.body)?;
         self.emit_default_return(Span::new(0, 0))
@@ -5892,6 +6083,15 @@ impl<'a> FnCompiler<'a> {
                     .ok()?;
                 self.types.specialize_class(name, &args).ok()
             }
+            Expr::Call { callee, .. } => {
+                let callee_ty = self.infer_expr_type(callee)?;
+                let callee_ty = non_nullish(&callee_ty).unwrap_or(callee_ty);
+                match callee_ty {
+                    Ty::Function { ret, .. } => Some(*ret),
+                    Ty::Any => Some(Ty::Any),
+                    _ => None,
+                }
+            }
             Expr::Closure {
                 params,
                 ret,
@@ -6051,6 +6251,246 @@ fn unify_type(
             }
         }
         _ => {}
+    }
+}
+
+fn closure_parents(closures: &BTreeMap<usize, ClosureInfo>) -> BTreeMap<usize, usize> {
+    let mut parents = BTreeMap::new();
+    for (id, info) in closures {
+        let mut children = BTreeSet::new();
+        collect_closure_ids_block(&info.body, &mut children);
+        for child in children {
+            parents.entry(child).or_insert(*id);
+        }
+    }
+    parents
+}
+
+fn collect_closure_ids_block(block: &Block, out: &mut BTreeSet<usize>) {
+    for statement in &block.statements {
+        collect_closure_ids_stmt(statement, out);
+    }
+}
+
+fn collect_closure_ids_stmt(statement: &Stmt, out: &mut BTreeSet<usize>) {
+    match statement {
+        Stmt::Let { pattern, value, .. } => {
+            collect_closure_ids_pattern(pattern, out);
+            collect_closure_ids_expr(value, out);
+        }
+        Stmt::Assign { target, value, .. } | Stmt::CompoundAssign { target, value, .. } => {
+            collect_closure_ids_expr(target, out);
+            collect_closure_ids_expr(value, out);
+        }
+        Stmt::Expr(expression) => collect_closure_ids_expr(expression, out),
+        Stmt::If {
+            condition,
+            then_block,
+            else_block,
+            ..
+        } => {
+            collect_closure_ids_expr(condition, out);
+            collect_closure_ids_block(then_block, out);
+            if let Some(else_block) = else_block {
+                collect_closure_ids_block(else_block, out);
+            }
+        }
+        Stmt::While {
+            condition, body, ..
+        } => {
+            collect_closure_ids_expr(condition, out);
+            collect_closure_ids_block(body, out);
+        }
+        Stmt::DoWhile {
+            body, condition, ..
+        } => {
+            collect_closure_ids_block(body, out);
+            collect_closure_ids_expr(condition, out);
+        }
+        Stmt::For {
+            init,
+            condition,
+            update,
+            body,
+            ..
+        } => {
+            if let Some(init) = init {
+                collect_closure_ids_stmt(init, out);
+            }
+            if let Some(condition) = condition {
+                collect_closure_ids_expr(condition, out);
+            }
+            if let Some(update) = update {
+                collect_closure_ids_stmt(update, out);
+            }
+            collect_closure_ids_block(body, out);
+        }
+        Stmt::ForOf {
+            pattern,
+            iterable,
+            body,
+            ..
+        } => {
+            collect_closure_ids_pattern(pattern, out);
+            collect_closure_ids_expr(iterable, out);
+            collect_closure_ids_block(body, out);
+        }
+        Stmt::ForIn {
+            pattern,
+            object,
+            body,
+            ..
+        } => {
+            collect_closure_ids_pattern(pattern, out);
+            collect_closure_ids_expr(object, out);
+            collect_closure_ids_block(body, out);
+        }
+        Stmt::Labeled { statement, .. } => collect_closure_ids_stmt(statement, out),
+        Stmt::Switch {
+            value,
+            cases,
+            default,
+            ..
+        } => {
+            collect_closure_ids_expr(value, out);
+            for case in cases {
+                collect_closure_ids_expr(&case.value, out);
+                collect_closure_ids_block(&case.body, out);
+            }
+            if let Some(default) = default {
+                collect_closure_ids_block(default, out);
+            }
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(value) = value {
+                collect_closure_ids_expr(value, out);
+            }
+        }
+        Stmt::Break { .. } | Stmt::Continue { .. } => {}
+        Stmt::Throw { value, .. } => collect_closure_ids_expr(value, out),
+        Stmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            collect_closure_ids_block(body, out);
+            if let Some(catch) = catch {
+                collect_closure_ids_pattern(&catch.pattern, out);
+                collect_closure_ids_block(&catch.body, out);
+            }
+            if let Some(finally) = finally {
+                collect_closure_ids_block(finally, out);
+            }
+        }
+        Stmt::With { object, body, .. } => {
+            collect_closure_ids_expr(object, out);
+            collect_closure_ids_block(body, out);
+        }
+    }
+}
+
+fn collect_closure_ids_pattern(pattern: &Pattern, out: &mut BTreeSet<usize>) {
+    match pattern {
+        Pattern::Name(..) => {}
+        Pattern::Default { pattern, value, .. } => {
+            collect_closure_ids_pattern(pattern, out);
+            collect_closure_ids_expr(value, out);
+        }
+        Pattern::Object { fields, rest, .. } => {
+            for (_, pattern, _) in fields {
+                collect_closure_ids_pattern(pattern, out);
+            }
+            if let Some(rest) = rest {
+                collect_closure_ids_pattern(rest, out);
+            }
+        }
+        Pattern::Array { elements, rest, .. } => {
+            for pattern in elements {
+                collect_closure_ids_pattern(pattern, out);
+            }
+            if let Some(rest) = rest {
+                collect_closure_ids_pattern(rest, out);
+            }
+        }
+    }
+}
+
+fn collect_closure_ids_expr(expression: &Expr, out: &mut BTreeSet<usize>) {
+    match expression {
+        Expr::Int(..)
+        | Expr::Long(..)
+        | Expr::Float(..)
+        | Expr::Bool(..)
+        | Expr::Str(..)
+        | Expr::Null(..)
+        | Expr::Undefined(..)
+        | Expr::Var(..)
+        | Expr::JsxTag { .. } => {}
+        Expr::Template(parts, _) => {
+            for part in parts {
+                if let TemplatePart::Expr(expression) = part {
+                    collect_closure_ids_expr(expression, out);
+                }
+            }
+        }
+        Expr::Array(entries, _) => {
+            for entry in entries {
+                match entry {
+                    ArrayEntry::Value(value) | ArrayEntry::Spread(value, _) => {
+                        collect_closure_ids_expr(value, out)
+                    }
+                }
+            }
+        }
+        Expr::Object(entries, _) => {
+            for entry in entries {
+                match entry {
+                    ObjectEntry::Field { value, .. } | ObjectEntry::Spread { value, .. } => {
+                        collect_closure_ids_expr(value, out)
+                    }
+                }
+            }
+        }
+        Expr::Member { object, .. }
+        | Expr::OptionalMember { object, .. }
+        | Expr::Await { value: object, .. }
+        | Expr::NonNull { value: object, .. }
+        | Expr::Delete { target: object, .. }
+        | Expr::Unary { value: object, .. }
+        | Expr::Update { target: object, .. } => collect_closure_ids_expr(object, out),
+        Expr::Index { object, index, .. } | Expr::OptionalIndex { object, index, .. } => {
+            collect_closure_ids_expr(object, out);
+            collect_closure_ids_expr(index, out);
+        }
+        Expr::Call { callee, args, .. } | Expr::New { callee, args, .. } => {
+            collect_closure_ids_expr(callee, out);
+            for arg in args {
+                match arg {
+                    CallArg::Value(value) | CallArg::Spread(value, _) => {
+                        collect_closure_ids_expr(value, out)
+                    }
+                }
+            }
+        }
+        Expr::Ternary {
+            condition,
+            then_value,
+            else_value,
+            ..
+        } => {
+            collect_closure_ids_expr(condition, out);
+            collect_closure_ids_expr(then_value, out);
+            collect_closure_ids_expr(else_value, out);
+        }
+        Expr::Closure { id, body, .. } => {
+            out.insert(*id);
+            collect_closure_ids_block(body, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_closure_ids_expr(left, out);
+            collect_closure_ids_expr(right, out);
+        }
     }
 }
 

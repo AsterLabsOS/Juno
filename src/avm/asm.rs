@@ -273,6 +273,14 @@ impl Assembler {
         self.op(Op::SpawnClosure, dest, closure, argc, 0);
     }
 
+    pub fn cancel_task(&mut self, dest: u8, task: u8) {
+        self.op(Op::CancelTask, dest, task, 0, 0);
+    }
+
+    pub fn is_task_cancelled(&mut self, dest: u8, task: u8) {
+        self.op(Op::IsTaskCancelled, dest, task, 0, 0);
+    }
+
     pub fn push_handler(&mut self, label: &str) {
         self.op(Op::PushHandler, 0, 0, 0, 0);
         let position = self.code.len();
