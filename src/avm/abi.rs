@@ -91,6 +91,7 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.ui", "fill_round_rect") => (Some(PERMISSION_UI_WINDOW), 6, HostResult::Unit),
         ("aster.ui", "text") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.ui", "present") => (Some(PERMISSION_UI_WINDOW), 0, HostResult::Unit),
+        ("aster.ui", "edit_text") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.notify", "post") => (Some(PERMISSION_NOTIFICATIONS_POST), 2, HostResult::Unit),
         ("aster.net", "request") => (Some(PERMISSION_NETWORK_REQUEST), 1, HostResult::I32),
         ("aster.net", "get") => (Some(PERMISSION_NETWORK_REQUEST), 1, HostResult::String),
