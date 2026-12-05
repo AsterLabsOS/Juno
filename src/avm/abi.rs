@@ -110,6 +110,12 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.assets", "getPackageAsset") => {
             (Some(PERMISSION_ASSETS_READ), 1, HostResult::String)
         }
+        ("aster.assets", "getPackageAssetBytes") => {
+            (Some(PERMISSION_ASSETS_READ), 1, HostResult::AnyRef)
+        }
+        ("aster.account", "currentUser") => {
+            (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::AnyRef)
+        }
         ("aster.os", "tmpdir") => (None, 0, HostResult::String),
         ("aster.os", "uptime") => (None, 0, HostResult::I64),
         ("aster.os", "cpus") => (None, 0, HostResult::AnyRef),
