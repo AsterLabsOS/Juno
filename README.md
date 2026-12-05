@@ -156,8 +156,7 @@ export function draw(user: User): number {
 ### Types
 
 - Primitive names are lowercase: `number`, `long`, `float`, `boolean`,
-  `string`, `void`, and `any`. The compatibility spellings `Int`, `Long`,
-  `Float`, `Bool`, `String`, and `Unit` are accepted for existing Aster apps.
+  `string`, `void`, and `any`.
 - Object types are structural: `{ username: string, id: number }`.
 - `&` intersects object types. Fields are merged and canonicalised by name.
 - `|` unions and `field?: T` optional fields are supported.
@@ -244,11 +243,6 @@ apart.
 
 The compiler is not a security boundary. The VM is.
 
-## Compatibility with existing Aster apps
-
-The parser still accepts `fn`, `->`, `Int`, and the other legacy primitive
-spellings, so the existing `apps/os/welcome` and `apps/user/hello` sources
-continue to compile while they migrate to `function` and lowercase types.
 `juno.json` is required for `juno build`; `juno check` can run without one.
 
 ## Current limits

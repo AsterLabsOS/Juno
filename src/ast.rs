@@ -92,13 +92,13 @@ impl Ty {
     /// Map a primitive or primitive alias to a type.
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
-            "number" | "number32" | "int" | "Int" | "i32" => Self::Int,
-            "bigint" | "long" | "Long" | "i64" => Self::Long,
-            "float" | "Float" | "double" | "f64" => Self::Float,
-            "boolean" | "bool" | "Bool" => Self::Bool,
-            "string" | "String" | "str" => Self::String,
-            "void" | "Void" | "unit" | "Unit" => Self::Unit,
-            "any" | "Any" | "unknown" => Self::Any,
+            "number" => Self::Int,
+            "long" => Self::Long,
+            "float" => Self::Float,
+            "boolean" => Self::Bool,
+            "string" => Self::String,
+            "void" => Self::Unit,
+            "any" => Self::Any,
             "null" => Self::Null,
             "undefined" => Self::Undefined,
             _ => return None,

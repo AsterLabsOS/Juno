@@ -1,4 +1,4 @@
 // os:clipboard — text clipboard access.
 
-extern fn read_text() -> string;
-extern fn write_text(text: string) -> void;
+extern function read_text(): string;
+extern function write_text(text: string): void;

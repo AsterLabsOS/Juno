@@ -2,9 +2,9 @@
 //
 // The VM checks network.request and the manifest must list exact destinations.
 // request returns an HTTP status code. get/post return the response body.
-// fetch returns a map with status, body, and content_type fields.
+// fetch returns a response object.
 
-extern fn request(url: string) -> number;
-extern fn get(url: string) -> string;
-extern fn post(url: string, body: string) -> string;
-extern fn fetch(method: string, url: string, body: string) -> any;
+extern function request(url: string): number;
+extern function get(url: string): string;
+extern function post(url: string, body: string): string;
+extern function fetch(method: string, url: string, body: string): { status: number, body: string, content_type: string };

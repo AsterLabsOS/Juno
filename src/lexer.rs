@@ -24,7 +24,6 @@ pub enum TokenKind {
     Let,
     Const,
     Function,
-    Fn,
     If,
     Else,
     While,
@@ -78,7 +77,6 @@ pub enum TokenKind {
     Dot,
     Ellipsis,
     Arrow,
-    ThinArrow,
     Assign,
     EqEq,
     Ne,
@@ -199,9 +197,7 @@ impl<'a> Lexer<'a> {
                 }
                 '-' => {
                     self.bump();
-                    if self.eat('>') {
-                        TokenKind::ThinArrow
-                    } else if self.eat('-') {
+                    if self.eat('-') {
                         TokenKind::MinusMinus
                     } else if self.eat('=') {
                         TokenKind::MinusAssign
@@ -456,8 +452,7 @@ impl<'a> Lexer<'a> {
         match value.as_str() {
             "let" | "var" => TokenKind::Let,
             "const" => TokenKind::Const,
-            "function" | "func" => TokenKind::Function,
-            "fn" => TokenKind::Fn,
+            "function" => TokenKind::Function,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,

@@ -1,4 +1,4 @@
 // os:random — cryptographically random values.
 
-extern fn bytes(count: number) -> string;
-extern fn number(max: long) -> long;
+extern function randomBytes(count: number): string;
+extern function randomInt(max: long): long;

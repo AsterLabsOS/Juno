@@ -2,5 +2,5 @@
 //
 // The runtime checks clock.coarse. Fine-grained timing is not exposed to apps.
 
-extern fn coarse_ms() -> long;
-extern fn monotonic_ms() -> long;
+extern function coarse_ms(): long;
+extern function monotonic_ms(): long;

@@ -17,7 +17,6 @@ export function main(): number {
 - The return type is optional. A function without a return type is `void`
   (except `main`, which defaults to `number`).
 - A parameter without a type is `any`.
-- `fn name(...) -> Type` is the legacy spelling and is still accepted.
 
 ## Return
 

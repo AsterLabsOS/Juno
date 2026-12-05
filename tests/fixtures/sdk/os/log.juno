@@ -3,4 +3,4 @@
 // The runtime checks log.write. Production builds redact app payloads; this is
 // for diagnostics, not user-facing output.
 
-extern fn write(text: String) -> Unit;
+extern function write(text: string): void;

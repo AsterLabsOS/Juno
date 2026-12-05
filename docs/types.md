@@ -18,9 +18,8 @@ sense; a class also introduces a nominal instance type (see
 | `null` | nullish reference | null reference |
 | `undefined` | absent value | unit |
 
-`number` is not an IEEE double. Use `float` for floating-point work. Legacy
-spellings `Int`, `Long`, `Float`, `Bool`, `String`, and `Unit` are accepted for
-existing Aster apps.
+`number` is not an IEEE double. Use `float` for floating-point work. Primitive
+names are lowercase; legacy spellings are rejected.
 
 ## Object types
 

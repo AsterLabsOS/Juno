@@ -1,8 +1,19 @@
-// os:process — process and environment information.
+// os:process — Node-compatible process API.
 
-extern fn argv() -> any;
-extern fn env_get(name: string) -> string;
-extern fn env_set(name: string, value: string) -> void;
-extern fn cwd() -> string;
-extern fn chdir(path: string) -> boolean;
-extern fn pid() -> number;
+extern function argv(): string[];
+extern function argv0(): string;
+extern function execPath(): string;
+extern function execArgv(): string[];
+extern function env(): Map<string, string>;
+extern function cwd(): string;
+extern function chdir(path: string): boolean;
+extern function pid(): number;
+extern function ppid(): number;
+extern function platform(): string;
+extern function version(): string;
+extern function uptime(): long;
+extern function hrtime(): long[];
+extern function memoryUsage(): { rss: long, heapTotal: long, heapUsed: long, external: long };
+extern function cpuUsage(): { user: long, system: long };
+extern function title(): string;
+extern function umask(): number;

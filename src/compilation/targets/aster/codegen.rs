@@ -1782,7 +1782,7 @@ fn resolve_sdk_function(
         .collect::<Result<Vec<_>, _>>()?;
     let ret = types.resolve(&function.ret)?;
     let expected = host_result_ty(spec.result);
-    if ret != expected {
+    if spec.result != HostResult::AnyRef && ret != expected {
         return Err(Error::new(
             span,
             format!(

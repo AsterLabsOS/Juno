@@ -26,7 +26,7 @@ and the Aster target contract.
 13. [CLI](cli.md) — `build`, `check`, `init`, `sdk`, `targets`.
 14. [Targets](targets.md) — Aster, memory, permissions, VM extensions.
 15. [Diagnostics](diagnostics.md) — common errors and fixes.
-16. [Compatibility](compatibility.md) — legacy syntax and JavaScript differences.
+16. [Compatibility](compatibility.md) - JavaScript differences and type mapping.
 17. [Limitations](limitations.md) — deliberate current boundaries.
 
 ## A complete program

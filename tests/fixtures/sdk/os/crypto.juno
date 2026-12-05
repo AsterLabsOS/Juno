@@ -1,0 +1,4 @@
+// os:crypto — Node-compatible cryptographic basics.
+
+extern function randomUUID(): string;
+extern function timingSafeEqual(left: string, right: string): boolean;

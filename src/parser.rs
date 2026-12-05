@@ -1,9 +1,8 @@
 //! Recursive-descent parser for Juno.
 //!
-//! The syntax is JavaScript-like. `function` (and the compatibility spelling
-//! `fn`) declares functions, `let`/`const` declare bindings, primitive type
-//! names are lowercase, and JSX elements lower to the project's configured UI
-//! factory during parsing.
+//! The syntax is JavaScript-like. `function` declares functions, `let`/`const`
+//! declare bindings, primitive type names are lowercase, and JSX elements lower
+//! to the project's configured UI factory during parsing.
 
 use crate::ast::{
     ArrayEntry, BinaryOp, Block, CallArg, CatchClause, ClassDecl, ClassField, Decorator, EnumDecl,
@@ -141,11 +140,7 @@ impl<'a> Parser<'a> {
                     program.classes.push(class);
                 } else if matches!(
                     self.peek(),
-                    TokenKind::Export
-                        | TokenKind::Extern
-                        | TokenKind::Async
-                        | TokenKind::Function
-                        | TokenKind::Fn
+                    TokenKind::Export | TokenKind::Extern | TokenKind::Async | TokenKind::Function
                 ) {
                     let mut function = self.function()?;
                     function.decorators = decorators;
@@ -217,7 +212,7 @@ impl<'a> Parser<'a> {
                 }
             } else if matches!(
                 self.peek(),
-                TokenKind::Extern | TokenKind::Async | TokenKind::Function | TokenKind::Fn
+                TokenKind::Extern | TokenKind::Async | TokenKind::Function
             ) {
                 program.functions.push(self.function()?);
             } else {
@@ -283,6 +278,13 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok((name, span))
             }
+            // A small number of Node-compatible SDK names are language
+            // keywords (`os.type`). Accept them where a name is expected.
+            TokenKind::Type => {
+                let span = self.span();
+                self.advance();
+                Ok(("type".to_string(), span))
+            }
             _ => Err(Error::new(self.span(), format!("expected {what}"))),
         }
     }
@@ -325,7 +327,6 @@ impl<'a> Parser<'a> {
                 | TokenKind::Export
                 | TokenKind::Extern
                 | TokenKind::Function
-                | TokenKind::Fn
                 | TokenKind::Async
                 | TokenKind::Class
                 | TokenKind::Enum
@@ -544,7 +545,7 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
             let is_async = self.eat(&TokenKind::Async);
-            let has_function_keyword = self.eat(&TokenKind::Function) || self.eat(&TokenKind::Fn);
+            let has_function_keyword = self.eat(&TokenKind::Function);
             let (member_name, _) = self.expect_ident("a class member name")?;
             if matches!(self.peek(), TokenKind::LParen) || has_function_keyword {
                 let function = self.function_tail(
@@ -644,7 +645,7 @@ impl<'a> Parser<'a> {
         let exported = self.eat(&TokenKind::Export);
         let external = self.eat(&TokenKind::Extern);
         let is_async = self.eat(&TokenKind::Async);
-        let span = if self.eat(&TokenKind::Function) || self.eat(&TokenKind::Fn) {
+        let span = if self.eat(&TokenKind::Function) {
             self.tokens[self.index - 1].span
         } else {
             return Err(Error::new(
@@ -669,7 +670,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "`(` after a function name")?;
         let params = self.params()?;
         self.expect(&TokenKind::RParen, "`)` after parameters")?;
-        let ret = if self.eat(&TokenKind::Colon) || self.eat(&TokenKind::ThinArrow) {
+        let ret = if self.eat(&TokenKind::Colon) {
             self.type_expr()?
         } else if name == "main" {
             Ty::Int
@@ -2086,6 +2087,12 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::Var(name, span))
             }
+            // Node-compatible `os.type()`: the keyword is a variable name only
+            // when it appears in expression position.
+            TokenKind::Type => {
+                self.advance();
+                Ok(Expr::Var("type".to_string(), span))
+            }
             TokenKind::LParen => {
                 self.advance();
                 let value = self.expression()?;
@@ -2095,7 +2102,7 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => self.array_literal(),
             TokenKind::LBrace => self.object_literal(),
             TokenKind::Lt => self.jsx_element(),
-            TokenKind::Function | TokenKind::Fn => self.function_expression(),
+            TokenKind::Function => self.function_expression(),
             TokenKind::Punct(ch) => Err(Error::new(span, format!("unexpected character '{ch}'"))),
             TokenKind::Eof => Err(Error::new(span, "unexpected end of file")),
             _ => Err(Error::new(span, "expected an expression")),
@@ -2217,7 +2224,6 @@ impl<'a> Parser<'a> {
     fn function_expression(&mut self) -> Result<Expr, Error> {
         let span = self.span();
         self.eat(&TokenKind::Function);
-        self.eat(&TokenKind::Fn);
         if matches!(self.peek(), TokenKind::Ident(_))
             && matches!(self.peek_at(1), TokenKind::LParen)
         {
@@ -2226,7 +2232,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "`(` after `function`")?;
         let (this_ty, params) = self.params_with_this()?;
         self.expect(&TokenKind::RParen, "`)` after parameters")?;
-        let ret = if self.eat(&TokenKind::Colon) || self.eat(&TokenKind::ThinArrow) {
+        let ret = if self.eat(&TokenKind::Colon) {
             self.type_expr()?
         } else {
             Ty::Any
@@ -2290,7 +2296,7 @@ impl<'a> Parser<'a> {
                     let next = index + 1;
                     match self.tokens.get(next).map(|token| &token.kind) {
                         Some(TokenKind::Arrow) => return true,
-                        Some(TokenKind::Colon) | Some(TokenKind::ThinArrow) => {
+                        Some(TokenKind::Colon) => {
                             let mut angle = 0i32;
                             for token in self.tokens.iter().skip(next + 1) {
                                 match token.kind {
@@ -2331,7 +2337,7 @@ impl<'a> Parser<'a> {
                 span: name_span,
             }]
         };
-        let ret = if self.eat(&TokenKind::Colon) || self.eat(&TokenKind::ThinArrow) {
+        let ret = if self.eat(&TokenKind::Colon) {
             self.type_expr()?
         } else {
             Ty::Any

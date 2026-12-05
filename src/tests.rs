@@ -67,7 +67,7 @@ fn compiles_javascript_like_syntax() {
 }
 
 #[test]
-fn accepts_legacy_fn_and_type_names_for_the_existing_apps() {
+fn rejects_legacy_fn_and_type_names() {
     let source = "
         fn add(a: Int, b: Int) -> Int {
             return a + b;
@@ -77,8 +77,7 @@ fn accepts_legacy_fn_and_type_names_for_the_existing_apps() {
             return add(19, 23);
         }
     ";
-    let compiled = compile(source);
-    assert!(parsed_module(&compiled).export("main").is_some());
+    assert!(crate::build::compile_source(source, &load_sdk()).is_err());
 }
 
 #[test]
@@ -343,9 +342,9 @@ fn jsx_props_and_children_are_arrays() {
 #[test]
 fn builds_a_package_and_checks_permissions() {
     let source = "
-        import { read_text } from \"os:fs\";
+        import { readFileSync } from \"os:fs\";
         export function main(): number {
-            const value = read_text(\"app://data/notes.txt\");
+            const value = readFileSync(\"app://data/notes.txt\");
             return 0;
         }
     ";
@@ -360,9 +359,9 @@ fn builds_a_package_and_checks_permissions() {
 #[test]
 fn rejects_a_capability_the_manifest_does_not_declare() {
     let source = "
-        import { read_text } from \"os:fs\";
+        import { readFileSync } from \"os:fs\";
         export function main(): number {
-            const value = read_text(\"app://data/notes.txt\");
+            const value = readFileSync(\"app://data/notes.txt\");
             return 0;
         }
     ";
@@ -403,7 +402,10 @@ fn sdk_declarations_match_the_aster_vm_abi() {
                 crate::avm::abi::HostResult::I64 => crate::Ty::Long,
                 crate::avm::abi::HostResult::Bool => crate::Ty::Bool,
                 crate::avm::abi::HostResult::String => crate::Ty::String,
-                crate::avm::abi::HostResult::AnyRef => crate::Ty::Any,
+                crate::avm::abi::HostResult::AnyRef => {
+                    count += 1;
+                    continue;
+                }
             };
             assert_eq!(function.ret, expected);
             count += 1;

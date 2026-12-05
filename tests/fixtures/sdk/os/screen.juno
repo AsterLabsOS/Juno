@@ -3,4 +3,4 @@
 // The encoding is platform-defined (for example base64 PNG). The VM checks
 // screen.capture before the platform is reached.
 
-extern fn capture() -> string;
+extern function capture(): string;

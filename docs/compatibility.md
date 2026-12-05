@@ -1,24 +1,8 @@
 # Compatibility
 
-## Legacy Juno syntax
-
-Existing Aster apps used Rust-like spellings. They remain accepted so the
-existing `apps/os/welcome` and `apps/user/hello` sources compile while they
-migrate.
-
-| Legacy | Preferred |
-|--------|-----------|
-| `fn name(...) -> T` | `function name(...): T` |
-| `Int` | `number` |
-| `Long` | `long` |
-| `Float` | `float` |
-| `Bool` | `boolean` |
-| `String` | `string` |
-| `Unit` | `void` |
-| `extern fn` | `extern function` |
-| `var` | `let` |
-
-`juno check` accepts either style. New code should use the JavaScript-like form.
+Juno has one syntax: JavaScript-like `function`, lowercase primitive types, `let`
+and `const`, and `extern function`. Legacy Rust-like spellings (`fn`, `->`, `Int`,
+`String`, `Bool`, `Long`, `Unit`) are rejected.
 
 ## Differences from JavaScript
 

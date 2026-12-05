@@ -1,12 +1,22 @@
-// os:os — host operating-system information.
+// os:os — Node-compatible operating-system information.
 
-extern fn platform() -> string;
-extern fn arch() -> string;
-extern fn hostname() -> string;
-extern fn homedir() -> string;
-extern fn tmpdir() -> string;
-extern fn uptime() -> long;
-extern fn total_memory() -> long;
-extern fn free_memory() -> long;
-extern fn cpus() -> any;
-extern fn user_info() -> any;
+extern function platform(): string;
+extern function arch(): string;
+extern function hostname(): string;
+extern function homedir(): string;
+extern function tmpdir(): string;
+extern function uptime(): long;
+extern function totalmem(): long;
+extern function freemem(): long;
+extern function cpus(): any[];
+extern function userInfo(): { username: string, homedir: string };
+extern function release(): string;
+extern function type(): string;
+extern function machine(): string;
+extern function endianness(): string;
+extern function version(): string;
+extern function devNull(): string;
+extern function EOL(): string;
+extern function availableParallelism(): number;
+extern function loadavg(): number[];
+extern function networkInterfaces(): Map<string, any>;

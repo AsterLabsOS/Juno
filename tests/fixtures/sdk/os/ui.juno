@@ -3,10 +3,10 @@
 // Every call is a capability import served by the compositor. The runtime
 // checks ui.window before the host sees the call.
 
-extern fn width() -> Int;
-extern fn height() -> Int;
-extern fn clear(color: Int) -> Unit;
-extern fn fill_rect(x: Int, y: Int, width: Int, height: Int, color: Int) -> Unit;
-extern fn fill_round_rect(x: Int, y: Int, width: Int, height: Int, radius: Int, color: Int) -> Unit;
-extern fn text(x: Int, y: Int, scale: Int, color: Int, text: String) -> Unit;
-extern fn present() -> Unit;
+extern function width(): number;
+extern function height(): number;
+extern function clear(color: number): void;
+extern function fill_rect(x: number, y: number, width: number, height: number, color: number): void;
+extern function fill_round_rect(x: number, y: number, width: number, height: number, radius: number, color: number): void;
+extern function text(x: number, y: number, scale: number, color: number, text: string): void;
+extern function present(): void;

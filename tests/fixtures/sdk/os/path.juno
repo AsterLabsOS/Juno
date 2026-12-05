@@ -1,9 +1,13 @@
-// os:path — host path manipulation.
+// os:path — Node-compatible path API.
 
-extern fn join(left: string, right: string) -> string;
-extern fn basename(path: string) -> string;
-extern fn dirname(path: string) -> string;
-extern fn extname(path: string) -> string;
-extern fn normalize(path: string) -> string;
-extern fn is_absolute(path: string) -> boolean;
-extern fn sep() -> string;
+extern function join(left: string, right: string): string;
+extern function resolve(path: string): string;
+extern function normalize(path: string): string;
+extern function isAbsolute(path: string): boolean;
+extern function relative(source: string, destination: string): string;
+extern function dirname(path: string): string;
+extern function basename(path: string): string;
+extern function extname(path: string): string;
+extern function delimiter(): string;
+extern function sep(): string;
+extern function toNamespacedPath(path: string): string;
