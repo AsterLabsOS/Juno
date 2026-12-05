@@ -36,6 +36,13 @@ impl PartialEq for Field {
     }
 }
 
+/// A part of a template-literal type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TemplateTypePart {
+    Text(String),
+    Type(Box<Ty>),
+}
+
 /// A Juno type expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -53,6 +60,7 @@ pub enum Ty {
     Enum(String),
     Generic(String),
     StringLiteral(String),
+    Template(Vec<TemplateTypePart>),
     KeyOf(Box<Ty>),
     Applied {
         name: String,
@@ -113,6 +121,21 @@ impl Ty {
             Self::Enum(name) => name.clone(),
             Self::Generic(name) => name.clone(),
             Self::StringLiteral(value) => format!("\"{value}\""),
+            Self::Template(parts) => {
+                let mut out = String::from("`");
+                for part in parts {
+                    match part {
+                        TemplateTypePart::Text(text) => out.push_str(text),
+                        TemplateTypePart::Type(ty) => {
+                            out.push_str("${");
+                            out.push_str(&ty.name());
+                            out.push('}');
+                        }
+                    }
+                }
+                out.push('`');
+                out
+            }
             Self::KeyOf(inner) => format!("keyof {}", inner.name()),
             Self::Applied { name, args } => {
                 let inner = args.iter().map(Ty::name).collect::<Vec<_>>().join(", ");

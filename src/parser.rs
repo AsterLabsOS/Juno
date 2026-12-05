@@ -8,7 +8,7 @@
 use crate::ast::{
     ArrayEntry, BinaryOp, Block, CallArg, CatchClause, ClassDecl, ClassField, Decorator, EnumDecl,
     EnumVariant, Expr, Field, Function, Import, ImportName, ObjectEntry, Param, Pattern, Program,
-    Span, Stmt, SwitchCase, TemplatePart, Ty, TypeAlias, UnaryOp, UpdateOp,
+    Span, Stmt, SwitchCase, TemplatePart, TemplateTypePart, Ty, TypeAlias, UnaryOp, UpdateOp,
 };
 use crate::error::Error;
 use crate::lexer::{LexTemplatePart, Token, TokenKind, lex};
@@ -45,6 +45,20 @@ pub fn parse_expression_source(source: &str, jsx: &JsxConfig) -> Result<Expr, Er
         return Err(Error::new(parser.span(), "unexpected trailing input"));
     }
     Ok(expression)
+}
+
+/// Parse one type from source. Used by template-literal types.
+pub fn parse_type_source(source: &str) -> Result<Ty, Error> {
+    let jsx = JsxConfig::default();
+    let mut parser = Parser::new(source, lex(source)?, &jsx);
+    let ty = parser.type_expr()?;
+    if !matches!(parser.peek(), TokenKind::Eof) {
+        return Err(Error::new(
+            parser.span(),
+            "unexpected trailing input in type",
+        ));
+    }
+    Ok(ty)
 }
 
 pub fn parse_externs(source: &str) -> Result<Vec<Function>, Error> {
@@ -853,18 +867,29 @@ impl<'a> Parser<'a> {
     fn type_primary(&mut self) -> Result<Ty, Error> {
         let mut ty = if let TokenKind::Template(parts) = self.peek().clone() {
             self.advance();
-            let mut text = String::new();
+            let mut lowered = Vec::new();
             let mut simple = true;
             for part in parts {
                 match part {
-                    LexTemplatePart::Text(value) => text.push_str(&value),
-                    LexTemplatePart::Expr(_) => simple = false,
+                    LexTemplatePart::Text(value) => lowered.push(TemplateTypePart::Text(value)),
+                    LexTemplatePart::Expr(source) => {
+                        simple = false;
+                        lowered.push(TemplateTypePart::Type(Box::new(parse_type_source(
+                            &source,
+                        )?)));
+                    }
                 }
             }
             if simple {
+                let mut text = String::new();
+                for part in lowered {
+                    if let TemplateTypePart::Text(value) = part {
+                        text.push_str(&value);
+                    }
+                }
                 Ty::StringLiteral(text)
             } else {
-                Ty::String
+                Ty::Template(lowered)
             }
         } else if self.eat(&TokenKind::Keyof) {
             Ty::KeyOf(Box::new(self.type_primary()?))

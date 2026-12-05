@@ -11,7 +11,9 @@
 //! field's index is derived from its position in the sorted field list, so two
 //! values with the same fields always have the same runtime layout.
 
-use crate::ast::{ClassDecl, EnumDecl, Field, Pattern, Program, Span, Ty, TypeAlias};
+use crate::ast::{
+    ClassDecl, EnumDecl, Field, Pattern, Program, Span, TemplateTypePart, Ty, TypeAlias,
+};
 use crate::error::Error;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -253,6 +255,18 @@ impl TypeTable {
                 .cloned()
                 .ok_or_else(|| Error::plain(format!("unbound generic type parameter '{name}'"))),
             Ty::StringLiteral(value) => Ok(Ty::StringLiteral(value.clone())),
+            Ty::Template(parts) => {
+                let mut resolved = Vec::with_capacity(parts.len());
+                for part in parts {
+                    resolved.push(match part {
+                        TemplateTypePart::Text(text) => TemplateTypePart::Text(text.clone()),
+                        TemplateTypePart::Type(ty) => {
+                            TemplateTypePart::Type(Box::new(self.resolve_inner(ty, env, seen)?))
+                        }
+                    });
+                }
+                Ok(Ty::Template(resolved))
+            }
             Ty::KeyOf(inner) => {
                 let inner = self.resolve_inner(inner, env, seen)?;
                 let mut keys = self.keys_of(&inner);
@@ -407,6 +421,11 @@ impl TypeTable {
                 }
                 if resolved.len() == 1 {
                     Ok(resolved.pop().expect("one union member"))
+                } else if resolved
+                    .iter()
+                    .all(|part| matches!(part, Ty::String | Ty::StringLiteral(_) | Ty::Template(_)))
+                {
+                    Ok(Ty::String)
                 } else {
                     Ok(Ty::Union(resolved))
                 }
@@ -656,6 +675,21 @@ impl TypeTable {
             (Ty::Array(_), Ty::Array(_)) => {
                 Err(format!("cannot assign {} to {}", from.name(), to.name()))
             }
+            (Ty::StringLiteral(text), Ty::Template(parts)) => {
+                if template_matches(text, parts) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "string literal \"{text}\" does not match {}",
+                        Ty::Template(parts.clone()).name()
+                    ))
+                }
+            }
+            (Ty::String, Ty::Template(_)) => Err(format!(
+                "{} may not match the template-literal type",
+                from.name()
+            )),
+            (Ty::Template(_), Ty::String) => Ok(()),
             (Ty::StringLiteral(_), Ty::String) => Ok(()),
             (Ty::String, Ty::StringLiteral(_)) => Ok(()),
             (Ty::StringLiteral(a), Ty::StringLiteral(b)) => {
@@ -712,6 +746,11 @@ impl TypeTable {
         };
         if values.iter().all(|value| value == first) {
             first.clone()
+        } else if values
+            .iter()
+            .all(|value| matches!(value, Ty::String | Ty::StringLiteral(_) | Ty::Template(_)))
+        {
+            Ty::String
         } else {
             Ty::Any
         }
@@ -769,6 +808,90 @@ impl TypeTable {
 pub fn class_type_name(name: &str, args: &[Ty]) -> String {
     let inner = args.iter().map(Ty::name).collect::<Vec<_>>().join(",");
     format!("{name}<{inner}>")
+}
+
+fn template_matches(text: &str, parts: &[TemplateTypePart]) -> bool {
+    template_match_at(text.as_bytes(), parts, 0)
+}
+
+fn template_match_at(text: &[u8], parts: &[TemplateTypePart], offset: usize) -> bool {
+    let Some(part) = parts.first() else {
+        return offset == text.len();
+    };
+    match part {
+        TemplateTypePart::Text(fragment) => {
+            let fragment = fragment.as_bytes();
+            offset + fragment.len() <= text.len()
+                && &text[offset..offset + fragment.len()] == fragment
+                && template_match_at(text, &parts[1..], offset + fragment.len())
+        }
+        TemplateTypePart::Type(ty) => match ty.as_ref() {
+            Ty::String | Ty::Any => {
+                for end in offset..=text.len() {
+                    if template_match_at(text, &parts[1..], end) {
+                        return true;
+                    }
+                }
+                false
+            }
+            Ty::StringLiteral(literal) => {
+                let literal = literal.as_bytes();
+                offset + literal.len() <= text.len()
+                    && &text[offset..offset + literal.len()] == literal
+                    && template_match_at(text, &parts[1..], offset + literal.len())
+            }
+            Ty::Union(options) => options.iter().any(|option| {
+                template_match_at(
+                    text,
+                    &[TemplateTypePart::Type(Box::new(option.clone()))]
+                        .into_iter()
+                        .chain(parts[1..].iter().cloned())
+                        .collect::<Vec<_>>(),
+                    offset,
+                )
+            }),
+            Ty::Int | Ty::Long => {
+                let end = scan_number(text, offset, false);
+                end > offset && template_match_at(text, &parts[1..], end)
+            }
+            Ty::Float => {
+                let end = scan_number(text, offset, true);
+                end > offset && template_match_at(text, &parts[1..], end)
+            }
+            Ty::Bool => {
+                let remaining = &text[offset..];
+                if remaining.starts_with(b"true") {
+                    template_match_at(text, &parts[1..], offset + 4)
+                } else if remaining.starts_with(b"false") {
+                    template_match_at(text, &parts[1..], offset + 5)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        },
+    }
+}
+
+fn scan_number(text: &[u8], offset: usize, float: bool) -> usize {
+    let mut index = offset;
+    if index < text.len() && (text[index] == b'-' || text[index] == b'+') {
+        index += 1;
+    }
+    let digits = index;
+    while index < text.len() && text[index].is_ascii_digit() {
+        index += 1;
+    }
+    if index == digits {
+        return offset;
+    }
+    if float && index < text.len() && text[index] == b'.' {
+        index += 1;
+        while index < text.len() && text[index].is_ascii_digit() {
+            index += 1;
+        }
+    }
+    index
 }
 
 fn merge_class_fields_env(
@@ -880,6 +1003,17 @@ fn substitute_type(ty: &Ty, env: &BTreeMap<String, Ty>) -> Ty {
                 .collect(),
         ),
         Ty::Array(element) => Ty::Array(Box::new(substitute_type(element, env))),
+        Ty::Template(parts) => Ty::Template(
+            parts
+                .iter()
+                .map(|part| match part {
+                    TemplateTypePart::Text(text) => TemplateTypePart::Text(text.clone()),
+                    TemplateTypePart::Type(ty) => {
+                        TemplateTypePart::Type(Box::new(substitute_type(ty, env)))
+                    }
+                })
+                .collect(),
+        ),
         Ty::Intersection(parts) => Ty::Intersection(
             parts
                 .iter()

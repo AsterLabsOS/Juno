@@ -182,8 +182,8 @@ request was accepted. `IsTaskCancelled rd, ra` reports whether cancellation was
 requested. Cancellation is cooperative and per task:
 
 - cancelling a completed task is a no-op and writes `false`;
-- cancelling a pending task marks it cancelled and completes it with `Unit`;
-  awaiting it yields `Unit` and does not run the body;
+- cancelling a pending task marks it cancelled and completes it; awaiting it traps
+  with `CANCELLED` and does not run the body;
 - cancelling a running task marks it, but the task finishes cooperatively; it can
   poll `isCancelled()` and return early;
 - `Await` on a task that already finished yields its stored result.

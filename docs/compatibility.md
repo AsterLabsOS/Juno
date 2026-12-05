@@ -47,8 +47,8 @@ migrate.
 - No structural function overloads.
 - No discriminated-union narrowing engine beyond union assignability and runtime
   checks.
-- Conditional, mapped, and template-literal types are evaluated; template-literal
-  types with interpolation behave as `string`.
+- Conditional, mapped, and template-literal types are evaluated;
+  template-literal types match string literals against their placeholders.
 - Classes are nominal instance types; structural object types remain separate.
 
 ## Package compatibility

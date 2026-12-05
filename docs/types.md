@@ -168,8 +168,9 @@ type Route = `user-${string}`;
 
 - Conditional types evaluate a concrete `extends` check.
 - Mapped types expand a string-literal key union, commonly from `keyof`.
-- Template-literal types without interpolation become string-literal types;
-  interpolation is currently treated as `string`.
+- Template-literal types match string literals against text and `${Type}`
+  placeholders, including `${string}`, `${number}`, `${boolean}`, and
+  string-literal placeholders.
 
 ## Type aliases
 

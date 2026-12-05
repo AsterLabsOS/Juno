@@ -131,8 +131,8 @@ export function main(): number {
 
 Cancellation is cooperative. `cancel()` requests cancellation, `isCancelled()`
 reports the request, and cancelling a completed task is a no-op. Cancelling a
-pending task completes it with `undefined` and prevents its body from running;
-cancelling a running task only marks it, so the body should poll
+pending task prevents its body from running; awaiting it traps with `CANCELLED`.
+Cancelling a running task only marks it, so the body should poll
 `isCancelled()`. The VM opcode contract is in
 [Targets](targets.md#task-cancellation).
 

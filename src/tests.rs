@@ -1421,7 +1421,7 @@ fn exports_generic_functions() {
     let compiled = compile(source);
     let module = parsed_module(&compiled);
     assert!(module.export("identity<number>").is_some());
-    assert!(module.export("identity").is_some());
+    assert!(module.export("identity").is_none());
     assert!(module.export("main").is_some());
 }
 
@@ -1491,6 +1491,31 @@ fn compiles_task_cancellation_methods() {
     ";
     let compiled = compile(source);
     assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
+fn evaluates_template_literal_types() {
+    let good = r#"
+        type Route = `user-${number}`;
+        type Prefixed = `id-${string}`;
+
+        export function main(): number {
+            const route: Route = "user-42";
+            const prefixed: Prefixed = "id-abc";
+            return route.length + prefixed.length;
+        }
+    "#;
+    let compiled = compile(good);
+    assert!(parsed_module(&compiled).export("main").is_some());
+
+    let bad = r#"
+        type Route = `user-${number}`;
+        export function main(): number {
+            const route: Route = "admin-42";
+            return 0;
+        }
+    "#;
+    assert!(crate::build::compile_source(bad, &load_sdk()).is_err());
 }
 
 fn unique() -> u64 {

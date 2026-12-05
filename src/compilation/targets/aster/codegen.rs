@@ -425,14 +425,6 @@ pub fn compile(program: &Program, sdk: &Sdk) -> Result<CompiledModule, Error> {
                 .export(specialization, ctx.functions[specialization].index);
             exports.push(specialization.clone());
         }
-        // A single specialization also gets the source name so ordinary callers
-        // keep working. Multiple specializations are inherently ambiguous and
-        // are exported only under their concrete names.
-        if specializations.len() == 1 {
-            ctx.builder
-                .export(&function.name, ctx.functions[&specializations[0]].index);
-            exports.push(function.name.clone());
-        }
     }
 
     let mut permissions = BTreeSet::new();
@@ -1837,7 +1829,7 @@ fn avm_type(ty: &Ty) -> Type {
         Ty::String => Type::String,
         Ty::Unit => Type::Unit,
         Ty::Undefined => Type::Unit,
-        Ty::StringLiteral(_) => Type::String,
+        Ty::StringLiteral(_) | Ty::Template(_) => Type::String,
         Ty::Null
         | Ty::Any
         | Ty::Named(_)
@@ -2747,7 +2739,7 @@ impl<'a> FnCompiler<'a> {
             }
             Expr::Str(value, _) => {
                 let reg = self.string_literal(value)?;
-                Ok((reg, Ty::String))
+                Ok((reg, Ty::StringLiteral(value.clone())))
             }
             Expr::Null(_) => {
                 let reg = self.alloc_temp()?;
@@ -3261,7 +3253,7 @@ impl<'a> FnCompiler<'a> {
                     self.asm.array_len(dest, object_reg);
                     return Ok((dest, Ty::Int));
                 }
-                Ty::String | Ty::StringLiteral(_) => {
+                Ty::String | Ty::StringLiteral(_) | Ty::Template(_) => {
                     self.asm.string_len(dest, object_reg);
                     return Ok((dest, Ty::Int));
                 }
@@ -3352,7 +3344,7 @@ impl<'a> FnCompiler<'a> {
                     Ty::Union(vec![args.get(1).cloned().unwrap_or(Ty::Any), Ty::Undefined]),
                 ))
             }
-            Ty::String | Ty::StringLiteral(_) => {
+            Ty::String | Ty::StringLiteral(_) | Ty::Template(_) => {
                 self.expect_type(index_ty, &Ty::Int, span, "string index")?;
                 self.asm.reg3(Op::StringByteAt, dest, object_reg, index_reg);
                 Ok((dest, Ty::Int))
@@ -3754,7 +3746,7 @@ impl<'a> FnCompiler<'a> {
             return Ok(None);
         };
         let concrete = if type_args.is_empty() {
-            self.infer_generic_arguments(&decl, args)
+            self.infer_generic_arguments(&decl, args, span)?
         } else {
             type_args
                 .iter()
@@ -3808,7 +3800,12 @@ impl<'a> FnCompiler<'a> {
         Ok(Some(info))
     }
 
-    fn infer_generic_arguments(&self, decl: &Function, args: &[CallArg]) -> Vec<Ty> {
+    fn infer_generic_arguments(
+        &self,
+        decl: &Function,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<Vec<Ty>, Error> {
         let params: BTreeSet<String> = decl.type_params.iter().cloned().collect();
         let mut bounds = BTreeMap::new();
         for (param, arg) in decl.params.iter().zip(args) {
@@ -3819,10 +3816,19 @@ impl<'a> FnCompiler<'a> {
                 unify_type(&param.ty, &actual, &params, &mut bounds);
             }
         }
-        decl.type_params
-            .iter()
-            .map(|name| bounds.get(name).cloned().unwrap_or(Ty::Any))
-            .collect()
+        let mut resolved = Vec::new();
+        for name in &decl.type_params {
+            match bounds.get(name) {
+                Some(value) => resolved.push(value.clone()),
+                None => {
+                    return Err(Error::new(
+                        span,
+                        format!("cannot infer type argument '{name}'; write it explicitly"),
+                    ));
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     fn add_linker(&mut self, path: &str) -> Result<usize, Error> {
@@ -4289,9 +4295,17 @@ impl<'a> FnCompiler<'a> {
                             Some(constructor) => {
                                 let mut constructor = constructor.clone();
                                 constructor.type_params = class.type_params.clone();
-                                self.infer_generic_arguments(&constructor, args)
+                                self.infer_generic_arguments(&constructor, args, span)?
                             }
-                            None => vec![Ty::Any; class.type_params.len()],
+                            None => {
+                                return Err(Error::new(
+                                    span,
+                                    format!(
+                                        "cannot infer type arguments for generic class '{}'; write them explicitly",
+                                        name
+                                    ),
+                                ));
+                            }
                         }
                     } else {
                         type_args
@@ -4368,7 +4382,7 @@ impl<'a> FnCompiler<'a> {
         let ty = if then_ty == else_ty {
             then_ty
         } else {
-            Ty::Union(vec![then_ty, else_ty])
+            self.resolve(&Ty::Union(vec![then_ty, else_ty]))?
         };
         self.temps = mark + 1;
         Ok((dest, ty))
@@ -4457,7 +4471,7 @@ impl<'a> FnCompiler<'a> {
         let (right_reg, right_ty) = self.expression(right)?;
         self.asm.reg(Op::Mov, dest, right_reg);
         self.asm.label(&end_label);
-        let ty = nullish_result(&left_ty, &right_ty);
+        let ty = self.resolve(&nullish_result(&left_ty, &right_ty))?;
         self.temps = mark + 1;
         Ok((dest, ty))
     }
@@ -4992,7 +5006,10 @@ impl<'a> FnCompiler<'a> {
         if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && (left.is_nullish() || right.is_nullish()) {
             return self.nullish_equality(op == BinaryOp::Eq, left, right, dest, a, b);
         }
-        if left != right && !(matches!(op, BinaryOp::Eq | BinaryOp::Ne)) {
+        let string_add = op == BinaryOp::Add
+            && matches!(left, Ty::String | Ty::StringLiteral(_) | Ty::Template(_))
+            && matches!(right, Ty::String | Ty::StringLiteral(_) | Ty::Template(_));
+        if left != right && !(matches!(op, BinaryOp::Eq | BinaryOp::Ne)) && !string_add {
             return Err(Error::new(
                 span,
                 format!(
@@ -5010,7 +5027,9 @@ impl<'a> FnCompiler<'a> {
             | BinaryOp::Div
             | BinaryOp::Rem
             | BinaryOp::Pow => {
-                if left == &Ty::String && op == BinaryOp::Add {
+                if matches!(left, Ty::String | Ty::StringLiteral(_) | Ty::Template(_))
+                    && op == BinaryOp::Add
+                {
                     self.asm.reg3(Op::StringConcat, dest, a, b);
                     return Ok(Ty::String);
                 }
@@ -5090,7 +5109,7 @@ impl<'a> FnCompiler<'a> {
                         self.asm
                             .reg3(if equal { Op::F64Eq } else { Op::F64Ne }, dest, a, b);
                     }
-                    Ty::String | Ty::StringLiteral(_) => {
+                    Ty::String | Ty::StringLiteral(_) | Ty::Template(_) => {
                         self.asm.reg3(Op::StringEq, dest, a, b);
                         if !equal {
                             let inverted = self.alloc_temp()?;
@@ -5099,9 +5118,9 @@ impl<'a> FnCompiler<'a> {
                         }
                     }
                     Ty::Union(parts)
-                        if parts
-                            .iter()
-                            .all(|part| matches!(part, Ty::String | Ty::StringLiteral(_))) =>
+                        if parts.iter().all(|part| {
+                            matches!(part, Ty::String | Ty::StringLiteral(_) | Ty::Template(_))
+                        }) =>
                     {
                         self.asm.reg3(Op::StringEq, dest, a, b);
                         if !equal {
@@ -5547,7 +5566,7 @@ impl<'a> FnCompiler<'a> {
                 self.const_bool(0, false)?;
                 self.asm.ret();
             }
-            Ty::String | Ty::StringLiteral(_) => {
+            Ty::String | Ty::StringLiteral(_) | Ty::Template(_) => {
                 let value = self.string_literal("")?;
                 self.asm.reg(Op::Mov, 0, value);
                 self.asm.ret();
@@ -5954,11 +5973,14 @@ impl<'a> FnCompiler<'a> {
                     .clone();
                 self.coerce_object(reg, &from_fields, to_fields)
             }
-            (Ty::StringLiteral(_), Ty::String) | (Ty::String, Ty::StringLiteral(_)) => Ok(reg),
+            (Ty::StringLiteral(_), Ty::String)
+            | (Ty::String, Ty::StringLiteral(_))
+            | (Ty::Template(_), Ty::String)
+            | (Ty::StringLiteral(_), Ty::Template(_)) => Ok(reg),
             (Ty::Union(parts), Ty::String)
-                if parts
-                    .iter()
-                    .all(|part| matches!(part, Ty::String | Ty::StringLiteral(_))) =>
+                if parts.iter().all(|part| {
+                    matches!(part, Ty::String | Ty::StringLiteral(_) | Ty::Template(_))
+                }) =>
             {
                 Ok(reg)
             }
