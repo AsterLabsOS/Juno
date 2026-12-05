@@ -23,6 +23,7 @@ pub const PERMISSION_CLIPBOARD_WRITE: &str = "clipboard.write";
 pub const PERMISSION_LOCATION_READ: &str = "location.read";
 pub const PERMISSION_CAMERA_CAPTURE: &str = "camera.capture";
 pub const PERMISSION_SCREEN_CAPTURE: &str = "screen.capture";
+pub const PERMISSION_PROCESS_ENV: &str = "process.env";
 
 /// The closed permission catalog accepted by a manifest.
 pub const PERMISSION_CATALOG: &[&str] = &[
@@ -50,6 +51,7 @@ pub const PERMISSION_CATALOG: &[&str] = &[
     "input.monitor",
     "automation.control",
     "accessibility.control",
+    PERMISSION_PROCESS_ENV,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,6 +105,37 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.location", "get") => (Some(PERMISSION_LOCATION_READ), 0, HostResult::String),
         ("aster.camera", "capture") => (Some(PERMISSION_CAMERA_CAPTURE), 0, HostResult::String),
         ("aster.screen", "capture") => (Some(PERMISSION_SCREEN_CAPTURE), 0, HostResult::String),
+        ("aster.os", "platform") => (None, 0, HostResult::String),
+        ("aster.os", "arch") => (None, 0, HostResult::String),
+        ("aster.os", "hostname") => (None, 0, HostResult::String),
+        ("aster.os", "homedir") => (None, 0, HostResult::String),
+        ("aster.os", "tmpdir") => (None, 0, HostResult::String),
+        ("aster.os", "uptime") => (None, 0, HostResult::I64),
+        ("aster.os", "total_memory") => (None, 0, HostResult::I64),
+        ("aster.os", "free_memory") => (None, 0, HostResult::I64),
+        ("aster.os", "cpus") => (None, 0, HostResult::AnyRef),
+        ("aster.os", "user_info") => (None, 0, HostResult::AnyRef),
+        ("aster.path", "join") => (None, 2, HostResult::String),
+        ("aster.path", "basename") => (None, 1, HostResult::String),
+        ("aster.path", "dirname") => (None, 1, HostResult::String),
+        ("aster.path", "extname") => (None, 1, HostResult::String),
+        ("aster.path", "normalize") => (None, 1, HostResult::String),
+        ("aster.path", "is_absolute") => (None, 1, HostResult::Bool),
+        ("aster.path", "sep") => (None, 0, HostResult::String),
+        ("aster.process", "argv") => (None, 0, HostResult::AnyRef),
+        ("aster.process", "env_get") => (Some(PERMISSION_PROCESS_ENV), 1, HostResult::String),
+        ("aster.process", "env_set") => (Some(PERMISSION_PROCESS_ENV), 2, HostResult::Unit),
+        ("aster.process", "cwd") => (None, 0, HostResult::String),
+        ("aster.process", "chdir") => (None, 1, HostResult::Bool),
+        ("aster.process", "pid") => (None, 0, HostResult::I32),
+        ("aster.random", "bytes") => (None, 1, HostResult::String),
+        ("aster.random", "number") => (None, 1, HostResult::I64),
+        ("aster.fs", "is_file") => (Some(PERMISSION_FILES_READ), 1, HostResult::Bool),
+        ("aster.fs", "is_dir") => (Some(PERMISSION_FILES_READ), 1, HostResult::Bool),
+        ("aster.fs", "rename") => (Some(PERMISSION_FILES_WRITE), 2, HostResult::Bool),
+        ("aster.fs", "copy") => (Some(PERMISSION_FILES_WRITE), 2, HostResult::Bool),
+        ("aster.fs", "append_text") => (Some(PERMISSION_FILES_WRITE), 2, HostResult::Unit),
+        ("aster.net", "fetch") => (Some(PERMISSION_NETWORK_REQUEST), 3, HostResult::AnyRef),
         _ => return None,
     };
     Some(HostSpec {

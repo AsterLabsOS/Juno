@@ -1,9 +1,10 @@
 // os:net — network requests.
 //
 // The VM checks network.request and the manifest must list exact destinations.
-// request returns an HTTP status code. get/post return the response body and
-// return unavailable if the platform has no transport for the URL.
+// request returns an HTTP status code. get/post return the response body.
+// fetch returns a map with status, body, and content_type fields.
 
 extern fn request(url: string) -> number;
 extern fn get(url: string) -> string;
 extern fn post(url: string, body: string) -> string;
+extern fn fetch(method: string, url: string, body: string) -> any;

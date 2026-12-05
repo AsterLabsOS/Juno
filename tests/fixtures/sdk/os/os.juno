@@ -1,0 +1,12 @@
+// os:os — host operating-system information.
+
+extern fn platform() -> string;
+extern fn arch() -> string;
+extern fn hostname() -> string;
+extern fn homedir() -> string;
+extern fn tmpdir() -> string;
+extern fn uptime() -> long;
+extern fn total_memory() -> long;
+extern fn free_memory() -> long;
+extern fn cpus() -> any;
+extern fn user_info() -> any;

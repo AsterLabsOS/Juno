@@ -1,0 +1,8 @@
+// os:process — process and environment information.
+
+extern fn argv() -> any;
+extern fn env_get(name: string) -> string;
+extern fn env_set(name: string, value: string) -> void;
+extern fn cwd() -> string;
+extern fn chdir(path: string) -> boolean;
+extern fn pid() -> number;

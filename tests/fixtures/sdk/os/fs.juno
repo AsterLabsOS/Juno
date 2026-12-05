@@ -5,8 +5,13 @@
 
 extern fn read_text(path: string) -> string;
 extern fn write_text(path: string, contents: string) -> void;
+extern fn append_text(path: string, contents: string) -> void;
 extern fn exists(path: string) -> boolean;
+extern fn is_file(path: string) -> boolean;
+extern fn is_dir(path: string) -> boolean;
 extern fn remove(path: string) -> boolean;
 extern fn list(path: string) -> string;
 extern fn size(path: string) -> long;
 extern fn create_dir(path: string) -> void;
+extern fn rename(source: string, destination: string) -> boolean;
+extern fn copy(source: string, destination: string) -> boolean;

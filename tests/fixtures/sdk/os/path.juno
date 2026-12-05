@@ -1,0 +1,9 @@
+// os:path — host path manipulation.
+
+extern fn join(left: string, right: string) -> string;
+extern fn basename(path: string) -> string;
+extern fn dirname(path: string) -> string;
+extern fn extname(path: string) -> string;
+extern fn normalize(path: string) -> string;
+extern fn is_absolute(path: string) -> boolean;
+extern fn sep() -> string;
