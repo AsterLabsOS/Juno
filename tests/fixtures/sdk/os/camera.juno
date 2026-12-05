@@ -1,0 +1,6 @@
+// os:camera — capture a still image.
+//
+// The encoding is platform-defined (for example base64 JPEG). The VM checks
+// camera.capture before the platform is reached.
+
+extern fn capture() -> string;

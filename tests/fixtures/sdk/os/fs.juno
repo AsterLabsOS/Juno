@@ -1,9 +1,12 @@
 // os:fs — the app's private data area.
 //
-// Paths must start with "app://data/". The VM checks files.read and files.write
-// per call; the host additionally confines the path to this app's data
-// directory. A path cannot escape with "..", a drive letter, or a backslash.
+// Paths must start with "app://data/". The VM checks files.* permissions before
+// the host is called; the host also confines the path to this app's data area.
 
-extern fn read_text(path: String) -> String;
-extern fn write_text(path: String, contents: String) -> Unit;
-extern fn exists(path: String) -> Bool;
+extern fn read_text(path: string) -> string;
+extern fn write_text(path: string, contents: string) -> void;
+extern fn exists(path: string) -> boolean;
+extern fn remove(path: string) -> boolean;
+extern fn list(path: string) -> string;
+extern fn size(path: string) -> long;
+extern fn create_dir(path: string) -> void;

@@ -1,7 +1,7 @@
 //! The Aster VM host ABI as seen by the compiler.
 //!
-//! This table is the target contract. It mirrors `packages/avm/src/host.rs` in
-//! the OS tree. A capability is never granted here: the VM checks every import
+//! This table is the target contract. It mirrors `astervm/src/host.rs` in the
+//! AsterVM tree. A capability is never granted here: the VM checks every import
 //! on every call, and a missing grant blocks the calling process thread while a
 //! trusted consent sheet is shown. Compiling against this table only proves the
 //! call is representable; it is not a security boundary.
@@ -16,6 +16,13 @@ pub const PERMISSION_NOTIFICATIONS_POST: &str = "notifications.post";
 pub const PERMISSION_NETWORK_REQUEST: &str = "network.request";
 pub const PERMISSION_FILES_READ: &str = "files.read";
 pub const PERMISSION_FILES_WRITE: &str = "files.write";
+pub const PERMISSION_FILES_CREATE: &str = "files.create";
+pub const PERMISSION_FILES_DELETE: &str = "files.delete";
+pub const PERMISSION_CLIPBOARD_READ: &str = "clipboard.read";
+pub const PERMISSION_CLIPBOARD_WRITE: &str = "clipboard.write";
+pub const PERMISSION_LOCATION_READ: &str = "location.read";
+pub const PERMISSION_CAMERA_CAPTURE: &str = "camera.capture";
+pub const PERMISSION_SCREEN_CAPTURE: &str = "screen.capture";
 
 /// The closed permission catalog accepted by a manifest.
 pub const PERMISSION_CATALOG: &[&str] = &[
@@ -76,10 +83,26 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.ui", "present") => (Some(PERMISSION_UI_WINDOW), 0, HostResult::Unit),
         ("aster.notify", "post") => (Some(PERMISSION_NOTIFICATIONS_POST), 2, HostResult::Unit),
         ("aster.net", "request") => (Some(PERMISSION_NETWORK_REQUEST), 1, HostResult::I32),
+        ("aster.net", "get") => (Some(PERMISSION_NETWORK_REQUEST), 1, HostResult::String),
+        ("aster.net", "post") => (Some(PERMISSION_NETWORK_REQUEST), 2, HostResult::String),
         ("aster.clock", "coarse_ms") => (Some(PERMISSION_CLOCK_COARSE), 0, HostResult::I64),
+        ("aster.clock", "monotonic_ms") => (Some(PERMISSION_CLOCK_COARSE), 0, HostResult::I64),
         ("aster.fs", "read_text") => (Some(PERMISSION_FILES_READ), 1, HostResult::String),
         ("aster.fs", "write_text") => (Some(PERMISSION_FILES_WRITE), 2, HostResult::Unit),
         ("aster.fs", "exists") => (Some(PERMISSION_FILES_READ), 1, HostResult::Bool),
+        ("aster.fs", "remove") => (Some(PERMISSION_FILES_DELETE), 1, HostResult::Bool),
+        ("aster.fs", "list") => (Some(PERMISSION_FILES_READ), 1, HostResult::String),
+        ("aster.fs", "size") => (Some(PERMISSION_FILES_READ), 1, HostResult::I64),
+        ("aster.fs", "create_dir") => (Some(PERMISSION_FILES_CREATE), 1, HostResult::Unit),
+        ("aster.clipboard", "read_text") => {
+            (Some(PERMISSION_CLIPBOARD_READ), 0, HostResult::String)
+        }
+        ("aster.clipboard", "write_text") => {
+            (Some(PERMISSION_CLIPBOARD_WRITE), 1, HostResult::Unit)
+        }
+        ("aster.location", "get") => (Some(PERMISSION_LOCATION_READ), 0, HostResult::String),
+        ("aster.camera", "capture") => (Some(PERMISSION_CAMERA_CAPTURE), 0, HostResult::String),
+        ("aster.screen", "capture") => (Some(PERMISSION_SCREEN_CAPTURE), 0, HostResult::String),
         _ => return None,
     };
     Some(HostSpec {

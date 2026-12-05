@@ -1,7 +1,9 @@
 // os:net — network requests.
 //
-// The runtime checks network.request and the manifest must list exact https
-// destinations. netd is not present in the QEMU slice yet, so the host returns
-// unavailable after the permission check rather than bypassing it.
+// The VM checks network.request and the manifest must list exact destinations.
+// request returns an HTTP status code. get/post return the response body and
+// return unavailable if the platform has no transport for the URL.
 
-extern fn request(url: String) -> Int;
+extern fn request(url: string) -> number;
+extern fn get(url: string) -> string;
+extern fn post(url: string, body: string) -> string;
