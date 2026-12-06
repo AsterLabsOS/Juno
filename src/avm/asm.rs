@@ -190,6 +190,26 @@ impl Assembler {
         self.op(Op::ArrayLen, dest, array, 0, 0);
     }
 
+    /// Append one value and return the new length in `dest`.
+    pub fn array_push(&mut self, dest: u8, array: u8, value: u8) {
+        self.op(Op::ArrayPush, dest, array, value, 0);
+    }
+
+    /// Remove and return the last value (or unit when empty).
+    pub fn array_pop(&mut self, dest: u8, array: u8) {
+        self.op(Op::ArrayPop, dest, array, 0, 0);
+    }
+
+    /// Remove and return the first value (or unit when empty).
+    pub fn array_shift(&mut self, dest: u8, array: u8) {
+        self.op(Op::ArrayShift, dest, array, 0, 0);
+    }
+
+    /// Insert one value at the front and return the new length in `dest`.
+    pub fn array_unshift(&mut self, dest: u8, array: u8, value: u8) {
+        self.op(Op::ArrayUnshift, dest, array, value, 0);
+    }
+
     pub fn string_len(&mut self, dest: u8, string: u8) {
         self.op(Op::StringLen, dest, string, 0, 0);
     }

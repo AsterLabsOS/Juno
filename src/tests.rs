@@ -517,6 +517,27 @@ fn imports_css_as_a_compile_time_string() {
 }
 
 #[test]
+fn compiles_array_methods_and_extension_methods() {
+    let source = "
+        function first(values: number[]): number {
+            return values[0];
+        }
+
+        export function main(): number {
+            const values: number[] = [1, 2];
+            values.push(3);
+            values.pop();
+            values.unshift(0);
+            values.shift();
+            values.push(4);
+            return values.length + first(values);
+        }
+    ";
+    let compiled = compile(source);
+    assert!(parsed_module(&compiled).export("main").is_some());
+}
+
+#[test]
 fn compiles_for_do_while_switch_match_and_ternary() {
     let source = "
         export function main(): number {

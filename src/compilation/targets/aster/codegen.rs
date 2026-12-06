@@ -141,6 +141,16 @@ enum CallTarget {
         method: String,
         args: Vec<CallArg>,
     },
+    ArrayMethod {
+        object: Expr,
+        method: String,
+        args: Vec<CallArg>,
+    },
+    Extension {
+        info: FunctionInfo,
+        object: Expr,
+        args: Vec<CallArg>,
+    },
     AsyncMethod {
         object: Expr,
         method: String,
@@ -3413,6 +3423,21 @@ impl<'a> FnCompiler<'a> {
                 method,
                 args,
             } => self.map_method(object, &method, &args, span),
+            CallTarget::ArrayMethod {
+                object,
+                method,
+                args,
+            } => self.array_method(object, &method, &args, span),
+            CallTarget::Extension {
+                info,
+                object,
+                args,
+            } => {
+                let mut all = Vec::with_capacity(args.len() + 1);
+                all.push(CallArg::Value(object));
+                all.extend(args);
+                self.direct_call(&info, None, &all, span, mark)
+            }
             CallTarget::AsyncMethod {
                 object,
                 method,
@@ -3649,6 +3674,28 @@ impl<'a> FnCompiler<'a> {
                     return Ok(CallTarget::StringMethod {
                         object: (**object).clone(),
                         method: name.clone(),
+                        args: args.to_vec(),
+                    });
+                }
+                if matches!(object_ty, Ty::Array(_))
+                    && matches!(name.as_str(), "push" | "pop" | "shift" | "unshift")
+                {
+                    return Ok(CallTarget::ArrayMethod {
+                        object: (**object).clone(),
+                        method: name.clone(),
+                        args: args.to_vec(),
+                    });
+                }
+                // Extension method: `value.name(args)` is equivalent to
+                // `name(value, args)` when a free function accepts the
+                // receiver as its first parameter.
+                if let Some(info) = self.ctx.functions.get(name).cloned()
+                    && let Some(receiver) = info.params.first()
+                    && self.types.assignable(&object_ty, receiver).is_ok()
+                {
+                    return Ok(CallTarget::Extension {
+                        info,
+                        object: (**object).clone(),
                         args: args.to_vec(),
                     });
                 }
@@ -4233,6 +4280,57 @@ impl<'a> FnCompiler<'a> {
                 Ok((dest, Ty::String))
             }
             other => Err(Error::new(span, format!("string has no method '{other}'"))),
+        }
+    }
+
+    fn array_method(
+        &mut self,
+        object: Expr,
+        method: &str,
+        args: &[CallArg],
+        span: Span,
+    ) -> Result<(u8, Ty), Error> {
+        let mark = self.temps;
+        let (object_reg, object_ty) = self.expression(&object)?;
+        let element = match self.resolve(&object_ty)? {
+            Ty::Array(element) => *element,
+            _ => Ty::Any,
+        };
+        match method {
+            "push" | "unshift" => {
+                if args.len() != 1 {
+                    return Err(Error::new(
+                        span,
+                        format!("array.{method} takes exactly one value"),
+                    ));
+                }
+                let CallArg::Value(value) = &args[0] else {
+                    return Err(Error::new(span, "array methods do not take spread arguments"));
+                };
+                let (value_reg, _) = self.expression(value)?;
+                let dest = self.alloc_temp()?;
+                if method == "push" {
+                    self.asm.array_push(dest, object_reg, value_reg);
+                } else {
+                    self.asm.array_unshift(dest, object_reg, value_reg);
+                }
+                self.temps = mark + 1;
+                Ok((dest, Ty::Int))
+            }
+            "pop" | "shift" => {
+                if !args.is_empty() {
+                    return Err(Error::new(span, format!("array.{method} takes no arguments")));
+                }
+                let dest = self.alloc_temp()?;
+                if method == "pop" {
+                    self.asm.array_pop(dest, object_reg);
+                } else {
+                    self.asm.array_shift(dest, object_reg);
+                }
+                self.temps = mark + 1;
+                Ok((dest, Ty::Union(vec![element, Ty::Undefined])))
+            }
+            other => Err(Error::new(span, format!("array has no method '{other}'"))),
         }
     }
 

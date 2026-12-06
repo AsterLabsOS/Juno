@@ -145,6 +145,17 @@ styleSheet(cardCss());
 
 The stylesheet only exports `css` and `styles`, both zero-argument strings.
 
+Arrays support `push`, `pop`, `shift`, and `unshift`. Any free function can also
+act as an extension method when its first parameter accepts the receiver:
+
+```juno
+function first(values: number[]): number {
+  return values[0];
+}
+
+const head = values.first();
+```
+
 ## The language
 
 Juno is deliberately closer to JavaScript/TypeScript than to Rust. The current

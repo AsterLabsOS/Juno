@@ -109,6 +109,10 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.location", "get") => (Some(PERMISSION_LOCATION_READ), 0, HostResult::String),
         ("aster.camera", "capture") => (Some(PERMISSION_CAMERA_CAPTURE), 0, HostResult::String),
         ("aster.screen", "capture") => (Some(PERMISSION_SCREEN_CAPTURE), 0, HostResult::String),
+        // App-owned configuration exposed to the app and the Settings menu.
+        ("aster.settings", "getApplicationSettings") => (None, 0, HostResult::AnyRef),
+        ("aster.settings", "setApplicationSetting") => (None, 2, HostResult::Unit),
+        ("aster.settings", "listApplicationSettings") => (None, 0, HostResult::AnyRef),
         // Physical component inventory for the system-information app.
         ("aster.hardware", "info") => (None, 0, HostResult::AnyRef),
         ("aster.os", "platform") => (None, 0, HostResult::String),

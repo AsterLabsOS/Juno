@@ -208,6 +208,10 @@ pub enum Op {
     F64Pow = 0xCD,
     CancelTask = 0xCE,
     IsTaskCancelled = 0xCF,
+    ArrayPush = 0xD0,
+    ArrayPop = 0xD1,
+    ArrayShift = 0xD2,
+    ArrayUnshift = 0xD3,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,6 +428,10 @@ impl Op {
             0xCD => Self::F64Pow,
             0xCE => Self::CancelTask,
             0xCF => Self::IsTaskCancelled,
+            0xD0 => Self::ArrayPush,
+            0xD1 => Self::ArrayPop,
+            0xD2 => Self::ArrayShift,
+            0xD3 => Self::ArrayUnshift,
             _ => return None,
         })
     }
