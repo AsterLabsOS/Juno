@@ -1,0 +1,36 @@
+// os:hardware - physical component inventory.
+//
+// One snapshot of the processor, caches, RAM, display and graphics device.
+// The values come from CPUID, the UEFI memory map and PCI configuration space,
+// so apps cannot probe hardware directly.
+
+extern function info(): {
+  cpu_vendor: string,
+  cpu_brand: string,
+  cpu_id: string,
+  cpu_cores: number,
+  cpu_threads: number,
+  cpu_mhz: number,
+  cache_l1d_kb: number,
+  cache_l1i_kb: number,
+  cache_l2_kb: number,
+  cache_l3_kb: number,
+  memory_total_mb: number,
+  memory_used_mb: number,
+  memory_free_mb: number,
+  heap_used_kb: number,
+  heap_mapped_kb: number,
+  frames_total: number,
+  frames_used: number,
+  display_width: number,
+  display_height: number,
+  display_scale: number,
+  display_format: string,
+  gpu_vendor: string,
+  gpu_device: string,
+  gpu_id: string,
+  firmware: string,
+  kernel: string,
+  machine: string,
+  uptime_s: number
+};

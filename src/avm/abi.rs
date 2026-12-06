@@ -108,8 +108,9 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.location", "get") => (Some(PERMISSION_LOCATION_READ), 0, HostResult::String),
         ("aster.camera", "capture") => (Some(PERMISSION_CAMERA_CAPTURE), 0, HostResult::String),
         ("aster.screen", "capture") => (Some(PERMISSION_SCREEN_CAPTURE), 0, HostResult::String),
-        ("aster.os", "platform") => (None, 0, HostResult::String),
-        ("aster.os", "arch") => (None, 0, HostResult::String),
+        // Physical component inventory for the system-information app.
+        ("aster.hardware", "info") => (None, 0, HostResult::AnyRef),
+        ("aster.os", "platform") => (None, 0, HostResult::String),        ("aster.os", "arch") => (None, 0, HostResult::String),
         ("aster.os", "hostname") => (None, 0, HostResult::String),
         ("aster.os", "homedir") => (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::String),
         ("aster.assets", "getPackageAsset") => {
