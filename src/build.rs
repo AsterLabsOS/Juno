@@ -185,10 +185,12 @@ fn visit_module(
     } else {
         // Imported modules contribute callable functions, not module exports.
         // Only the entry module's own exports are the package entry points.
-        merged.functions.extend(program.functions.into_iter().map(|mut function| {
-            function.exported = false;
-            function
-        }));
+        merged
+            .functions
+            .extend(program.functions.into_iter().map(|mut function| {
+                function.exported = false;
+                function
+            }));
     }
     merged.classes.extend(program.classes);
     merged.enums.extend(program.enums);
@@ -415,9 +417,7 @@ fn walk_assets(
 ) -> Result<(), Error> {
     let directory = root.join(relative);
     let mut entries: Vec<_> = fs::read_dir(&directory)
-        .map_err(|error| {
-            Error::plain(format!("cannot read {}: {error}", directory.display()))
-        })?
+        .map_err(|error| Error::plain(format!("cannot read {}: {error}", directory.display())))?
         .flatten()
         .map(|entry| entry.path())
         .collect();

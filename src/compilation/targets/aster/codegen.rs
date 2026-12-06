@@ -4216,7 +4216,10 @@ impl<'a> FnCompiler<'a> {
                 let mut count = 0;
                 for arg in args {
                     let CallArg::Value(value) = arg else {
-                        return Err(Error::new(span, "string methods do not take spread arguments"));
+                        return Err(Error::new(
+                            span,
+                            "string methods do not take spread arguments",
+                        ));
                     };
                     let (reg, ty) = self.expression(value)?;
                     self.check_assign(&ty, &Ty::Int, value.span(), "string index")?;

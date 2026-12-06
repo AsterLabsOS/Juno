@@ -92,6 +92,7 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.ui", "text") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
         ("aster.ui", "present") => (Some(PERMISSION_UI_WINDOW), 0, HostResult::Unit),
         ("aster.ui", "edit_text") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::Unit),
+        ("aster.ui", "input_key") => (Some(PERMISSION_UI_WINDOW), 5, HostResult::AnyRef),
         ("aster.notify", "post") => (Some(PERMISSION_NOTIFICATIONS_POST), 2, HostResult::Unit),
         ("aster.net", "request") => (Some(PERMISSION_NETWORK_REQUEST), 1, HostResult::I32),
         ("aster.net", "get") => (Some(PERMISSION_NETWORK_REQUEST), 1, HostResult::String),
@@ -110,7 +111,8 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         ("aster.screen", "capture") => (Some(PERMISSION_SCREEN_CAPTURE), 0, HostResult::String),
         // Physical component inventory for the system-information app.
         ("aster.hardware", "info") => (None, 0, HostResult::AnyRef),
-        ("aster.os", "platform") => (None, 0, HostResult::String),        ("aster.os", "arch") => (None, 0, HostResult::String),
+        ("aster.os", "platform") => (None, 0, HostResult::String),
+        ("aster.os", "arch") => (None, 0, HostResult::String),
         ("aster.os", "hostname") => (None, 0, HostResult::String),
         ("aster.os", "homedir") => (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::String),
         ("aster.assets", "getPackageAsset") => {
@@ -121,9 +123,7 @@ pub fn resolve(interface: &str, method: &str) -> Option<HostSpec> {
         }
         ("aster.runtime", "kind") => (None, 1, HostResult::I32),
         ("aster.runtime", "ui") => (None, 0, HostResult::AnyRef),
-        ("aster.account", "currentUser") => {
-            (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::AnyRef)
-        }
+        ("aster.account", "currentUser") => (Some(PERMISSION_ACCOUNT_READ), 0, HostResult::AnyRef),
         ("aster.os", "tmpdir") => (None, 0, HostResult::String),
         ("aster.os", "uptime") => (None, 0, HostResult::I64),
         ("aster.os", "cpus") => (None, 0, HostResult::AnyRef),

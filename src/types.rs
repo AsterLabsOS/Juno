@@ -683,11 +683,7 @@ impl TypeTable {
             }
             (Ty::Tuple(from_elements), Ty::Tuple(to_elements)) => {
                 if from_elements.len() != to_elements.len() {
-                    return Err(format!(
-                        "cannot assign {} to {}",
-                        from.name(),
-                        to.name()
-                    ));
+                    return Err(format!("cannot assign {} to {}", from.name(), to.name()));
                 }
                 for (index, (from_element, to_element)) in
                     from_elements.iter().zip(to_elements).enumerate()
