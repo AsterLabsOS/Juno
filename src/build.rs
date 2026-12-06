@@ -1,6 +1,6 @@
 //! Project layout, manifest validation, and package writing.
 
-use crate::ast::{Block, CallArg, Expr, Function, Import, Param, Pattern, Program, Span, Stmt};
+use crate::ast::{Block, CallArg, Expr, Function, Import, Param, Pattern, Program, Span, Stmt, Ty};
 use crate::avm::manifest::{Manifest, parse as parse_manifest};
 use crate::avm::package;
 use crate::compilation::{self, CompiledModule};
@@ -105,6 +105,31 @@ fn visit_module(
         let Some(child_path) = child_path else {
             continue;
         };
+        if child_path.extension().and_then(|ext| ext.to_str()) == Some("css") {
+            let css = fs::read_to_string(&child_path).map_err(|error| {
+                Error::plain(format!("cannot read stylesheet {}: {error}", child_path.display()))
+            })?;
+            if import.names.is_empty() {
+                return Err(Error::new(
+                    import.span,
+                    "stylesheet imports need a named `css` or `styles` import",
+                ));
+            }
+            for name in &import.names {
+                if name.imported != "css" && name.imported != "styles" {
+                    return Err(Error::new(
+                        name.span,
+                        format!(
+                            "stylesheet '{}' only exports `css` or `styles`",
+                            import.module
+                        ),
+                    ));
+                }
+                program.functions.push(styles_function(&name.local, &css, name.span));
+            }
+            remove.push(index);
+            continue;
+        }
         if let Some(namespace) = &import.namespace {
             user_namespaces.push((namespace.clone(), import.span));
         }
@@ -196,6 +221,30 @@ fn visit_module(
     merged.enums.extend(program.enums);
     merged.namespaces.extend(program.namespaces);
     Ok(())
+}
+
+/// Turn a stylesheet import into a zero-argument function returning its text.
+/// This keeps CSS in ordinary sidecar files while the AVM only ever receives
+/// strings through the normal function-call path.
+fn styles_function(local: &str, css: &str, span: Span) -> Function {
+    Function {
+        name: local.to_string(),
+        type_params: Vec::new(),
+        params: Vec::new(),
+        ret: Ty::String,
+        body: Some(Block {
+            statements: vec![Stmt::Return {
+                value: Some(Expr::Str(css.to_string(), span)),
+                span,
+            }],
+            span,
+        }),
+        exported: false,
+        external: false,
+        is_async: false,
+        decorators: Vec::new(),
+        span,
+    }
 }
 
 fn is_relative_module(module: &str) -> bool {

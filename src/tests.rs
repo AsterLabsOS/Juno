@@ -476,6 +476,47 @@ fn builds_a_project_from_juno_json() {
 }
 
 #[test]
+fn imports_css_as_a_compile_time_string() {
+    let root = std::env::temp_dir().join(format!(
+        "juno-css-test-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let src = root.join("src");
+    let components = src.join("components");
+    std::fs::create_dir_all(&components).expect("create project");
+    std::fs::write(
+        root.join("juno.json"),
+        r#"{ "target": "aster", "ui": { "factory": "AsterUI.createElement", "fragment": "AsterUI.createFragment" } }"#,
+    )
+    .expect("juno.json");
+    std::fs::write(root.join("manifest.toml"), manifest("")).expect("manifest");
+    std::fs::write(
+        components.join("button.css"),
+        ".button { background: #101010; }",
+    )
+    .expect("css");
+    std::fs::write(
+        src.join("main.juno"),
+        "import { css as buttonCss } from \"./components/button.css\";\nexport function main(): number { return buttonCss().length; }",
+    )
+    .expect("main");
+
+    let output = crate::build_project(
+        &root,
+        &crate::BuildOptions {
+            sdk_root: sdk_root(),
+            out: None,
+        },
+    )
+    .expect("build project");
+    let bytes = std::fs::read(&output.package).expect("read package");
+    Package::parse(&bytes).expect("package parses");
+
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
 fn compiles_for_do_while_switch_match_and_ternary() {
     let source = "
         export function main(): number {

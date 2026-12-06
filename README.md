@@ -109,7 +109,12 @@ Every project has three things:
 hello/
   juno.json          target and UI factory configuration
   manifest.toml      package identity, entry point, permissions
-  src/main.juno      application source
+  src/
+    main.juno        application entry point
+    components/
+      card.juno      ordinary Juno component module
+      card.css       its stylesheet
+  tests/             compiler and interaction checks
 ```
 
 `juno.json`:
@@ -127,6 +132,18 @@ hello/
 `target` defaults to `aster`. The `ui` entries default to the two Aster UI
 symbols above. A project can point them at another factory; the target resolves
 the path through a namespace import or the target's linker symbols.
+
+Relative imports resolve `.juno` modules beside the importing file. A `.css`
+sidecar is embedded as a compile-time string:
+
+```juno
+import { css as cardCss } from "./components/card.css";
+import { Card } from "./components/card.juno";
+
+styleSheet(cardCss());
+```
+
+The stylesheet only exports `css` and `styles`, both zero-argument strings.
 
 ## The language
 
